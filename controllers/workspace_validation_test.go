@@ -94,3 +94,91 @@ func (s *ControllerSuite) TestAPIServerWorkspaceCRDValidation() {
 func stringPtr(v string) *string {
 	return &v
 }
+
+func (s *ControllerSuite) TestAllowedServiceAccountsCRDValidation() {
+	cases := []struct {
+		name      string
+		accounts  []string
+		expectErr string
+	}{
+		{
+			name:     "valid-service-accounts",
+			accounts: []string{"custom-runner", "team-a.runner"},
+		},
+		{
+			name:      "invalid-service-account-name",
+			accounts:  []string{"custom-runner", "Evil \"Name"},
+			expectErr: "spec.apiServer.allowedServiceAccounts[1]",
+		},
+	}
+
+	for idx, tc := range cases {
+		s.T().Run(tc.name, func(t *testing.T) {
+			nsName := fmt.Sprintf("allowed-sa-validation-ns-%d", idx)
+			dspa := testutil.CreateEmptyDSPA()
+			dspa.Name = fmt.Sprintf("allowed-sa-validation-%d", idx)
+			dspa.Namespace = nsName
+			dspa.Spec.APIServer = &dspav1.APIServer{Deploy: true, AllowedServiceAccounts: tc.accounts}
+
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}
+			err := k8sClient.Create(ctx, ns)
+			require.NoError(t, ctrlclient.IgnoreAlreadyExists(err))
+			t.Cleanup(func() {
+				_ = ctrlclient.IgnoreNotFound(k8sClient.Delete(ctx, dspa))
+			})
+
+			err = k8sClient.Create(ctx, dspa)
+			if tc.expectErr != "" {
+				require.Error(t, err)
+				require.ErrorContains(t, err, tc.expectErr)
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
+}
+
+func (s *ControllerSuite) TestDefaultPipelineRunnerServiceAccountCRDValidation() {
+	cases := []struct {
+		name      string
+		saName    string
+		expectErr string
+	}{
+		{
+			name:   "valid-service-account-name",
+			saName: "custom-runner",
+		},
+		{
+			name:      "invalid-service-account-name",
+			saName:    "Not A Name",
+			expectErr: "spec.apiServer.defaultPipelineRunnerServiceAccount",
+		},
+	}
+
+	for idx, tc := range cases {
+		s.T().Run(tc.name, func(t *testing.T) {
+			nsName := fmt.Sprintf("default-runner-sa-validation-ns-%d", idx)
+			dspa := testutil.CreateEmptyDSPA()
+			dspa.Name = fmt.Sprintf("default-runner-sa-validation-%d", idx)
+			dspa.Namespace = nsName
+			dspa.Spec.APIServer = &dspav1.APIServer{Deploy: true, DefaultPipelineRunnerServiceAccount: tc.saName}
+
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}
+			err := k8sClient.Create(ctx, ns)
+			require.NoError(t, ctrlclient.IgnoreAlreadyExists(err))
+			t.Cleanup(func() {
+				_ = ctrlclient.IgnoreNotFound(k8sClient.Delete(ctx, dspa))
+			})
+
+			err = k8sClient.Create(ctx, dspa)
+			if tc.expectErr != "" {
+				require.Error(t, err)
+				require.ErrorContains(t, err, tc.expectErr)
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
+}

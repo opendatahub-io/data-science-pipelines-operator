@@ -88,6 +88,12 @@ type DSPAParams struct {
 	ObjectStorageConnection
 	CredentialsMode           *dspa.CredentialsMode
 	ServiceAccountAnnotations map[string]string
+	// DefaultPipelineRunnerServiceAccount is the resolved value of the
+	// DEFAULTPIPELINERUNNERSERVICEACCOUNT apiserver env var.
+	DefaultPipelineRunnerServiceAccount string
+	// AllowedServiceAccounts is the resolved comma-separated value of the
+	// ALLOWEDSERVICEACCOUNTS apiserver env var.
+	AllowedServiceAccounts string
 
 	// TLS
 	// The CA bundle path used by API server
@@ -871,6 +877,25 @@ func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePip
 	p.ProxyConfig = dsp.Spec.Proxy
 	p.resolvedMLflowEndpoint = ""
 	p.ServiceAccountAnnotations = dsp.Spec.ServiceAccountAnnotations
+
+	// Resolve the pipeline runner ServiceAccount env vars. An unset or empty
+	// custom value falls back to the DSPO-managed "pipeline-runner-<dspa-name>"
+	// ServiceAccount, and the default runner is always in the allowed list.
+	p.DefaultPipelineRunnerServiceAccount = "pipeline-runner-" + dsp.Name
+	p.AllowedServiceAccounts = p.DefaultPipelineRunnerServiceAccount
+	if p.APIServer != nil {
+		if custom := strings.TrimSpace(p.APIServer.DefaultPipelineRunnerServiceAccount); custom != "" {
+			p.DefaultPipelineRunnerServiceAccount = custom
+			p.AllowedServiceAccounts = custom
+		}
+		if len(p.APIServer.AllowedServiceAccounts) > 0 {
+			trimmed := make([]string, 0, len(p.APIServer.AllowedServiceAccounts))
+			for _, sa := range p.APIServer.AllowedServiceAccounts {
+				trimmed = append(trimmed, strings.TrimSpace(sa))
+			}
+			p.AllowedServiceAccounts = strings.Join(trimmed, ",")
+		}
+	}
 
 	// Extract CredentialsMode from ExternalStorage
 	externalObjectStorageEnabled := dsp.Spec.ObjectStorage != nil && dsp.Spec.ObjectStorage.ExternalStorage != nil
