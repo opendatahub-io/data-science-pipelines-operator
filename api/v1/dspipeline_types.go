@@ -274,6 +274,31 @@ type APIServer struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	PipelineTaskPVCDefaultStorageClass string `json:"pipelineTaskPVCDefaultStorageClass,omitempty"`
+
+	// DefaultPipelineRunnerServiceAccount is the ServiceAccount used by pipeline runs
+	// that do not specify one. The ServiceAccount is not created by DSPO: it must
+	// already exist in the namespace of this DSPA, with whatever RBAC the pipeline
+	// workloads require. When set, DSPO removes the ServiceAccount, Role, and
+	// RoleBinding it manages for the default runner. The default runner
+	// ServiceAccount is always allowed to run pipelines regardless of
+	// AllowedServiceAccounts. When unset, defaults to
+	// "pipeline-runner-<dspa-name>", which DSPO creates and binds.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	DefaultPipelineRunnerServiceAccount string `json:"defaultPipelineRunnerServiceAccount,omitempty"`
+
+	// AllowedServiceAccounts lists the ServiceAccounts, in addition to the default
+	// pipeline runner ServiceAccount, that pipeline runs may specify via
+	// serviceAccountName. The ServiceAccounts are not created by DSPO: they must
+	// already exist in the namespace of this DSPA, with whatever RBAC the pipeline
+	// workloads require. When unset, only the default pipeline runner
+	// ServiceAccount is allowed.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=100
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	AllowedServiceAccounts []string `json:"allowedServiceAccounts,omitempty"`
 }
 
 type APIServerWorkspace struct {

@@ -122,9 +122,9 @@ spec:
               value: "{{.ObjectStorageConnection.CredentialsSecret.SecretKey}}"
             {{ end }}
             - name: DEFAULTPIPELINERUNNERSERVICEACCOUNT
-              value: "pipeline-runner-{{.Name}}"
+              value: "{{.DefaultPipelineRunnerServiceAccount}}"
             - name: ALLOWEDSERVICEACCOUNTS
-              value: "pipeline-runner-{{.Name}}"
+              value: "{{.AllowedServiceAccounts}}"
             - name: OBJECTSTORECONFIG_BUCKETNAME
               value: "{{.ObjectStorageConnection.Bucket}}"
             - name: OBJECTSTORECONFIG_REGION

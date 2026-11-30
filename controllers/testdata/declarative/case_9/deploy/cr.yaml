@@ -1,0 +1,21 @@
+apiVersion: datasciencepipelinesapplications.opendatahub.io/v1
+kind: DataSciencePipelinesApplication
+metadata:
+  annotations:
+    datasciencepipelinesapplications.opendatahub.io/disable-managed-pipelines: "true"
+  name: testdsp9
+spec:
+  podToPodTLS: false
+  apiServer:
+    enableSamplePipeline: true
+    argoLauncherImage: argolauncherimage:test0
+    argoDriverImage: argodriverimage:test0
+    defaultPipelineRunnerServiceAccount: custom-runner
+    allowedServiceAccounts:
+      - custom-runner
+      - extra-runner
+  objectStorage:
+    minio:
+      image: minio:test0
+  mlmd:
+    deploy: true
