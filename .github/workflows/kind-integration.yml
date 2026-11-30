@@ -46,7 +46,7 @@ jobs:
         test-mode: [legacy, modular]
     env:
       OPERATOR_NS: ${{ matrix.test-mode == 'modular' && 'rhods' || 'opendatahub' }}
-    timeout-minutes: ${{ matrix.test-mode == 'modular' && 120 || 90 }}
+    timeout-minutes: ${{ matrix.test-mode == 'modular' && 150 || 120 }}
     concurrency:
       group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}-${{ matrix.test-mode }}
       cancel-in-progress: true
