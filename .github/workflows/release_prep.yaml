@@ -53,7 +53,7 @@ jobs:
       prereqs_successful: ${{ steps.vars.outputs.prereqs_successful }}
     steps:
       - name: checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
         with:
           token: ${{ secrets.DSP_DEVS_ACCESS_TOKEN }}
       - name: compatibility doc
@@ -76,7 +76,7 @@ jobs:
     needs: prereqs
     if: needs.prereqs.outputs.prereqs_successful == 'true'
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
         name: checkout
         with:
           token: ${{ secrets.DSP_DEVS_ACCESS_TOKEN }}
@@ -130,7 +130,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build_images
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
         name: checkout
         with:
           token: ${{ secrets.DSP_DEVS_ACCESS_TOKEN }}
