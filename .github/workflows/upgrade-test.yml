@@ -27,7 +27,7 @@ jobs:
       RESOURCES_DIR: ${{ github.workspace }}/.github/resources
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # fetching also previous commits to get tags
 
