@@ -34,7 +34,7 @@ jobs:
           echo "$PR_STATE" >> ./pr/pr_state
           echo "$HEAD_SHA" >> ./pr/head_sha
           echo "$EVENT_ACTION" >> ./pr/event_action
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pr
           path: pr/
