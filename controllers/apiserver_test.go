@@ -34,9 +34,11 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
@@ -353,6 +355,10 @@ func TestDeployAPIServerWithoutManagedPipelines(t *testing.T) {
 			APIServer: &dspav1.APIServer{
 				Deploy: true,
 			},
+			Database: &dspav1.Database{
+				DisableHealthCheck: false,
+				MariaDB:            &dspav1.MariaDB{Deploy: true},
+			},
 			ObjectStorage: &dspav1.ObjectStorage{
 				DisableHealthCheck: false,
 				Minio:              &dspav1.Minio{Deploy: false, Image: "someimage"},
@@ -361,6 +367,7 @@ func TestDeployAPIServerWithoutManagedPipelines(t *testing.T) {
 	}
 	dspa.Name = testDSPAName
 	dspa.Namespace = testNamespace
+	dspa.Annotations = map[string]string{dspav1.DisableManagedPipelinesAnnotation: "true"}
 
 	ctx, params, reconciler := CreateNewTestObjects()
 	err := params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log)
@@ -668,6 +675,7 @@ func TestExtractParams_ManagedPipelinesFailsWhenEnvVarEmpty(t *testing.T) {
 
 func TestExtractParams_ManagedPipelinesFailsWhenImageUnsetAndNotInOperatorConfig(t *testing.T) {
 	t.Cleanup(func() { viper.Reset() })
+	viper.Set(config.PipelinesComponentsImagePath, config.DefaultImageValue)
 
 	dspa := testutil.CreateDSPAWithManagedPipelines("", nil, nil)
 	dspa.Name = "dspa"
@@ -701,6 +709,7 @@ func TestExtractParams_ManagedPipelinesWhitespaceImageTreatedAsOmitted(t *testin
 
 func TestExtractParams_ManagedPipelinesWhitespaceOnlyFailsWithoutOperatorConfig(t *testing.T) {
 	t.Cleanup(func() { viper.Reset() })
+	viper.Set(config.PipelinesComponentsImagePath, config.DefaultImageValue)
 
 	dspa := testutil.CreateDSPAWithManagedPipelines("   ", nil, nil)
 	dspa.Name = "dspa"
@@ -724,6 +733,7 @@ func TestReconcile_SetsAPIServerNotReadyOnExtractParamsErrors(t *testing.T) {
 		{
 			name: "managed_pipelines_image_unset",
 			prepareDSPA: func(_ *testing.T) *dspav1.DataSciencePipelinesApplication {
+				viper.Set(config.PipelinesComponentsImagePath, config.DefaultImageValue)
 				d := testutil.CreateDSPAWithManagedPipelines("", nil, nil)
 				d.Name = "dspa-mp-status"
 				d.Namespace = "testnamespace"
@@ -1051,6 +1061,7 @@ func TestExtractParams_ManagedPipelineImageEnvVarsNilWithoutManagedPipelines(t *
 	dspa.Namespace = "ns"
 	dspa.Spec.APIServer = &dspav1.APIServer{Deploy: true}
 	dspa.Spec.APIServer.ManagedPipelines = nil
+	dspa.Annotations = map[string]string{dspav1.DisableManagedPipelinesAnnotation: "true"}
 
 	ctx, params, reconciler := CreateNewTestObjects()
 	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
@@ -1221,6 +1232,52 @@ func TestReconcileAPIServer_ConfigHashIdempotent(t *testing.T) {
 
 	assert.Equal(t, params1.APIServerConfigHash, params2.APIServerConfigHash,
 		"hash should be identical across reconciles with the same input")
+}
+
+func TestAPIServerDeploymentTemplate_StartupProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tls    bool
+		scheme corev1.URIScheme
+	}{
+		{name: "HTTP", scheme: corev1.URISchemeHTTP},
+		{name: "HTTPS", tls: true, scheme: corev1.URISchemeHTTPS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, params, reconciler := CreateNewTestObjects()
+			dspa := testutil.CreateEmptyDSPA()
+			dspa.Spec.APIServer.Deploy = true
+			require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+			params.PodToPodTLS = tc.tls
+
+			src, err := config.PathTemplateSource(reconciler.TemplatesPath+"apiserver/default/deployment.yaml.tmpl", params)
+			require.NoError(t, err)
+			objs, err := src.Parse()
+			require.NoError(t, err)
+			require.Len(t, objs, 1)
+
+			deployment := &appsv1.Deployment{}
+			require.NoError(t, reconciler.Scheme.Convert(&objs[0], deployment, nil))
+			container := getDSPipelineAPIServerContainer(deployment)
+			require.NotNil(t, container)
+			require.NotNil(t, container.StartupProbe)
+			probe := container.StartupProbe
+			require.NotNil(t, probe.HTTPGet)
+			assert.Equal(t, "/apis/v1beta1/healthz", probe.HTTPGet.Path)
+			assert.Equal(t, "http", probe.HTTPGet.Port.StrVal)
+			// HTTP is the Kubernetes default when scheme is omitted.
+			if probe.HTTPGet.Scheme != "" {
+				assert.Equal(t, tc.scheme, probe.HTTPGet.Scheme)
+			} else {
+				assert.Equal(t, corev1.URISchemeHTTP, tc.scheme)
+			}
+			assert.Equal(t, int32(120), probe.PeriodSeconds*probe.FailureThreshold)
+			require.NotNil(t, container.LivenessProbe)
+			assert.Equal(t, container.LivenessProbe.HTTPGet, probe.HTTPGet)
+			require.NotNil(t, container.ReadinessProbe)
+			assert.Equal(t, container.ReadinessProbe.HTTPGet, probe.HTTPGet)
+		})
+	}
 }
 
 func TestAPIServerDeploymentTemplate_IncludesObjectStoreRegion(t *testing.T) {
@@ -1478,4 +1535,141 @@ func TestReconcileAPIServer_ServiceAccountAnnotations(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAPIServerMetricsUseAuthenticatedProxy(t *testing.T) {
+	testNamespace := "testnamespace"
+	testDSPAName := "testdspa"
+	dspa := &dspav1.DataSciencePipelinesApplication{
+		ObjectMeta: metav1.ObjectMeta{Name: testDSPAName, Namespace: testNamespace},
+		Spec: dspav1.DSPASpec{
+			PodToPodTLS: testutil.BoolPtr(false),
+			APIServer: &dspav1.APIServer{
+				Deploy:      true,
+				EnableRoute: true,
+			},
+			Database:      &dspav1.Database{MariaDB: &dspav1.MariaDB{Deploy: true}},
+			ObjectStorage: &dspav1.ObjectStorage{Minio: &dspav1.Minio{Deploy: false, Image: "someimage"}},
+		},
+	}
+
+	ctx, params, reconciler := CreateNewTestObjects()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+	require.NoError(t, reconciler.ReconcileAPIServer(ctx, dspa, params))
+
+	monitor := &unstructured.Unstructured{}
+	monitor.SetGroupVersionKind(serviceMonitorGVK())
+	require.NoError(t, reconciler.Get(ctx, types.NamespacedName{
+		Name:      apiServerDefaultResourceNamePrefix + testDSPAName,
+		Namespace: testNamespace,
+	}, monitor))
+	endpoints, found, err := unstructured.NestedSlice(monitor.Object, "spec", "endpoints")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Len(t, endpoints, 1)
+	endpoint := endpoints[0].(map[string]interface{})
+	require.Equal(t, "prom-metrics", endpoint["port"])
+	require.Equal(t, "https", endpoint["scheme"])
+	require.Equal(t, "/metrics", endpoint["path"])
+	require.Equal(t, "/var/run/secrets/kubernetes.io/serviceaccount/token", endpoint["bearerTokenFile"])
+	tlsConfig := endpoint["tlsConfig"].(map[string]interface{})
+	require.Equal(t, "ds-pipeline-testdspa.testnamespace.svc", tlsConfig["serverName"])
+
+	caConfigMap := &corev1.ConfigMap{}
+	require.NoError(t, reconciler.Get(ctx, types.NamespacedName{
+		Name:      "ds-pipeline-proxy-ca-" + testDSPAName,
+		Namespace: testNamespace,
+	}, caConfigMap))
+	require.Equal(t, "true", caConfigMap.Annotations["service.beta.openshift.io/inject-cabundle"])
+
+	role := &rbacv1.Role{}
+	require.NoError(t, reconciler.Get(ctx, types.NamespacedName{
+		Name:      "ds-pipeline-metrics-" + testDSPAName,
+		Namespace: testNamespace,
+	}, role))
+	require.Equal(t, []rbacv1.PolicyRule{{
+		APIGroups:     []string{"datasciencepipelinesapplications.opendatahub.io"},
+		Resources:     []string{"datasciencepipelinesapplications/metrics"},
+		ResourceNames: []string{testDSPAName},
+		Verbs:         []string{"get"},
+	}}, role.Rules)
+
+	binding := &rbacv1.RoleBinding{}
+	require.NoError(t, reconciler.Get(ctx, types.NamespacedName{
+		Name:      "ds-pipeline-metrics-" + testDSPAName,
+		Namespace: testNamespace,
+	}, binding))
+	require.Equal(t, []rbacv1.Subject{
+		{Kind: "ServiceAccount", Name: "prometheus-k8s", Namespace: "openshift-monitoring"},
+		{Kind: "ServiceAccount", Name: "prometheus-user-workload", Namespace: "openshift-user-workload-monitoring"},
+		{Kind: "ServiceAccount", Name: "prometheus", Namespace: "redhat-ods-monitoring"},
+		{Kind: "ServiceAccount", Name: "data-science-monitoringstack-prometheus", Namespace: "redhat-ods-monitoring"},
+		{Kind: "ServiceAccount", Name: "prometheus", Namespace: "opendatahub-monitoring"},
+	}, binding.Subjects)
+
+	deployment := &appsv1.Deployment{}
+	require.NoError(t, reconciler.Get(ctx, types.NamespacedName{
+		Name:      apiServerDefaultResourceNamePrefix + testDSPAName,
+		Namespace: testNamespace,
+	}, deployment))
+	var proxyArgs []string
+	var prometheusProxyArgs []string
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		if container.Name == "kube-rbac-proxy" {
+			proxyArgs = container.Args
+		}
+		if container.Name == "kube-rbac-proxy-metrics" {
+			prometheusProxyArgs = container.Args
+		}
+	}
+	require.NotEmpty(t, proxyArgs)
+	require.Contains(t, proxyArgs, "--ignore-paths=/healthz,/apis/v1beta1/healthz")
+	require.NotContains(t, strings.Join(proxyArgs, " "), "/metrics")
+	require.NotEmpty(t, prometheusProxyArgs)
+	require.Contains(t, prometheusProxyArgs, "--allow-paths=/metrics")
+	require.Contains(t, prometheusProxyArgs, "--secure-listen-address=0.0.0.0:8445")
+
+	dspa.Spec.APIServer.EnableRoute = false
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+	require.NoError(t, reconciler.ReconcileAPIServer(ctx, dspa, params))
+	require.NoError(t, reconciler.Get(ctx, types.NamespacedName{
+		Name:      apiServerDefaultResourceNamePrefix + testDSPAName,
+		Namespace: testNamespace,
+	}, monitor))
+	endpoints, found, err = unstructured.NestedSlice(monitor.Object, "spec", "endpoints")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "prom-metrics", endpoints[0].(map[string]interface{})["port"])
+	require.NoError(t, reconciler.Get(ctx, types.NamespacedName{
+		Name:      "ds-pipeline-metrics-" + testDSPAName,
+		Namespace: testNamespace,
+	}, &rbacv1.Role{}))
+	require.NoError(t, reconciler.Get(ctx, types.NamespacedName{
+		Name:      "ds-pipeline-metrics-" + testDSPAName,
+		Namespace: testNamespace,
+	}, &rbacv1.RoleBinding{}))
+	require.NoError(t, reconciler.Get(ctx, types.NamespacedName{
+		Name:      "ds-pipeline-proxy-ca-" + testDSPAName,
+		Namespace: testNamespace,
+	}, &corev1.ConfigMap{}))
+
+	require.NoError(t, reconciler.Get(ctx, types.NamespacedName{
+		Name:      apiServerDefaultResourceNamePrefix + testDSPAName,
+		Namespace: testNamespace,
+	}, deployment))
+	var hasDashboardProxy, hasMetricsProxy bool
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		if container.Name == "kube-rbac-proxy" {
+			hasDashboardProxy = true
+		}
+		if container.Name == "kube-rbac-proxy-metrics" {
+			hasMetricsProxy = true
+		}
+	}
+	require.False(t, hasDashboardProxy)
+	require.True(t, hasMetricsProxy)
+}
+
+func serviceMonitorGVK() schema.GroupVersionKind {
+	return schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "ServiceMonitor"}
 }

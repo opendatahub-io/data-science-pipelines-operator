@@ -634,6 +634,10 @@ type DSPAStatus struct {
 type ComponentStatus struct {
 	// +kubebuilder:validation:Optional
 	APIServer ComponentDetailStatus `json:"apiServer,omitempty"`
+	// MLMDProxy is always serialized. ML-Metadata is not deployed; an empty
+	// object keeps clients that read status.components.mlmdProxy.url from crashing.
+	// +kubebuilder:validation:Optional
+	MLMDProxy ComponentDetailStatus `json:"mlmdProxy"`
 }
 
 type ComponentDetailStatus struct {
