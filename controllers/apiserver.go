@@ -30,7 +30,6 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -191,58 +190,15 @@ func (r *DSPAReconciler) ReconcileAPIServer(ctx context.Context, dsp *dspav1.Dat
 	if err != nil {
 		return err
 	}
-	// The DSPO-managed pipeline-runner ServiceAccount, Role, and RoleBinding are
-	// only deployed when the default pipeline runner is the DSPO-managed one.
-	// A custom defaultPipelineRunnerServiceAccount must pre-exist with its own RBAC.
-	managedRunnerName := "pipeline-runner-" + dsp.Name
-	deployManagedRunner := params.DefaultPipelineRunnerServiceAccount == managedRunnerName
-	pipelineRunnerTemplates := map[string]bool{
-		"apiserver/default/sa_pipeline-runner.yaml.tmpl":          true,
-		"apiserver/default/role_pipeline-runner.yaml.tmpl":        true,
-		"apiserver/default/rolebinding_pipeline-runner.yaml.tmpl": true,
-	}
 	remainingTemplates := make([]string, 0, len(templates))
 	for _, template := range templates {
-		if template != apiServerServerConfigTemplate && (deployManagedRunner || !pipelineRunnerTemplates[template]) {
+		if template != apiServerServerConfigTemplate {
 			remainingTemplates = append(remainingTemplates, template)
 		}
 	}
 	err = r.ApplyAll(dsp, params, remainingTemplates)
 	if err != nil {
 		return err
-	}
-
-	if !deployManagedRunner {
-		// Remove the DSPO-managed runner RBAC left over from a previous
-		// reconcile with the default runner. Only objects owned by this DSPA
-		// are deleted: a user-managed object that happens to carry the
-		// managed name (e.g. allowlisted via allowedServiceAccounts) must
-		// survive.
-		for _, obj := range []client.Object{
-			&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{},
-		} {
-			namespacedName := types.NamespacedName{Name: managedRunnerName, Namespace: dsp.Namespace}
-			if err := r.Client.Get(ctx, namespacedName, obj); err != nil {
-				if !apierrs.IsNotFound(err) && !meta.IsNoMatchError(err) {
-					return err
-				}
-				continue
-			}
-			if !metav1.IsControlledBy(obj, dsp) {
-				continue
-			}
-			// Delete the object that was inspected, pinned by UID and
-			// ResourceVersion: if another actor replaces the object or strips
-			// its controller reference after the ownership check, the
-			// precondition fails and the next reconcile re-evaluates ownership
-			// instead of deleting the modified object.
-			uid := obj.GetUID()
-			resourceVersion := obj.GetResourceVersion()
-			preconditions := client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}
-			if err := r.Client.Delete(ctx, obj, preconditions); err != nil && !apierrs.IsNotFound(err) {
-				return err
-			}
-		}
 	}
 
 	if dsp.Spec.APIServer.EnableRoute {
