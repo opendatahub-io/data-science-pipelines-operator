@@ -27,6 +27,7 @@ import (
 	"math/big"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -880,20 +881,28 @@ func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePip
 
 	// Resolve the pipeline runner ServiceAccount env vars. An unset or empty
 	// custom value falls back to the DSPO-managed "pipeline-runner-<dspa-name>"
-	// ServiceAccount, and the default runner is always in the allowed list.
-	p.DefaultPipelineRunnerServiceAccount = "pipeline-runner-" + dsp.Name
-	p.AllowedServiceAccounts = p.DefaultPipelineRunnerServiceAccount
+	// ServiceAccount. The managed runner is always in the allowed list: KFP
+	// persists the resolved runner on recurring runs and resubmits it on every
+	// trigger, so removing it from the allowlist would break existing
+	// schedules after a default switch.
+	managedRunner := "pipeline-runner-" + dsp.Name
+	p.DefaultPipelineRunnerServiceAccount = managedRunner
+	p.AllowedServiceAccounts = managedRunner
 	if p.APIServer != nil {
 		if custom := strings.TrimSpace(p.APIServer.DefaultPipelineRunnerServiceAccount); custom != "" {
 			p.DefaultPipelineRunnerServiceAccount = custom
-			p.AllowedServiceAccounts = custom
 		}
 		if len(p.APIServer.AllowedServiceAccounts) > 0 {
-			trimmed := make([]string, 0, len(p.APIServer.AllowedServiceAccounts))
+			allowed := make([]string, 0, len(p.APIServer.AllowedServiceAccounts)+1)
 			for _, sa := range p.APIServer.AllowedServiceAccounts {
-				trimmed = append(trimmed, strings.TrimSpace(sa))
+				sa = strings.TrimSpace(sa)
+				if sa == "" || sa == managedRunner || slices.Contains(allowed, sa) {
+					continue
+				}
+				allowed = append(allowed, sa)
 			}
-			p.AllowedServiceAccounts = strings.Join(trimmed, ",")
+			allowed = append(allowed, managedRunner)
+			p.AllowedServiceAccounts = strings.Join(allowed, ",")
 		}
 	}
 

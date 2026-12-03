@@ -72,41 +72,34 @@ func (suite *IntegrationTestSuite) TestPipelineRunnerServiceAccounts() {
 	if expectedDefaultSA == "" {
 		expectedDefaultSA = managedRunnerName
 	}
-	// The controller keeps the managed runner RBAC when the resolved default
-	// equals the managed name, including an explicit spec value that matches it.
-	customDefault := expectedDefaultSA != managedRunnerName
-	expectedAllowedSAs := expectedDefaultSA
-	if len(live.Spec.APIServer.AllowedServiceAccounts) > 0 {
-		trimmed := make([]string, 0, len(live.Spec.APIServer.AllowedServiceAccounts))
-		for _, sa := range live.Spec.APIServer.AllowedServiceAccounts {
-			trimmed = append(trimmed, strings.TrimSpace(sa))
+	// Mirror the operator's resolution: user entries (trimmed, deduped)
+	// with the managed runner name always appended.
+	allowedEntries := make([]string, 0, len(live.Spec.APIServer.AllowedServiceAccounts)+1)
+	for _, sa := range live.Spec.APIServer.AllowedServiceAccounts {
+		sa = strings.TrimSpace(sa)
+		if sa == "" || sa == managedRunnerName || slices.Contains(allowedEntries, sa) {
+			continue
 		}
-		expectedAllowedSAs = strings.Join(trimmed, ",")
+		allowedEntries = append(allowedEntries, sa)
 	}
+	allowedEntries = append(allowedEntries, managedRunnerName)
+	expectedAllowedSAs := strings.Join(allowedEntries, ",")
 
 	suite.T().Run("should propagate service account env vars to the API server", func(t *testing.T) {
 		suite.verifyServiceAccountEnvPropagated(t, expectedDefaultSA, expectedAllowedSAs)
 	})
 
-	suite.T().Run("managed runner RBAC should follow the configured default", func(t *testing.T) {
-		wantCreated := !customDefault
+	suite.T().Run("managed runner RBAC should exist", func(t *testing.T) {
+		// The managed runner ServiceAccount, Role, and RoleBinding always
+		// exist: recurring runs created before a default switch persist and
+		// resubmit their resolved ServiceAccount, so it must stay present and
+		// allowed.
 		for _, obj := range []client.Object{
 			&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{},
 		} {
 			err := suite.Clientmgr.k8sClient.Get(suite.Ctx,
 				types.NamespacedName{Name: managedRunnerName, Namespace: suite.DSPANamespace}, obj)
-			if wantCreated {
-				require.NoError(t, err, "%T %s should exist", obj, managedRunnerName)
-				continue
-			}
-			// Either absent, or a foreign object the controller correctly
-			// preserved. A leftover DSPA-controlled object is a failure.
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			require.NoError(t, err)
-			assert.False(t, metav1.IsControlledBy(obj, live),
-				"%T %s is still controlled by the DSPA but should have been removed", obj, managedRunnerName)
+			require.NoError(t, err, "%T %s should exist", obj, managedRunnerName)
 		}
 	})
 
@@ -152,7 +145,7 @@ func (suite *IntegrationTestSuite) TestPipelineRunnerServiceAccounts() {
 		// at run creation. Pick a name that is provably neither, so the
 		// assertion also holds for a live DSPA that allowlists this name.
 		rejectedSA := "not-allowlisted-runner"
-		for suffix := 0; rejectedSA == expectedDefaultSA ||
+		for suffix := 0; rejectedSA == expectedDefaultSA || rejectedSA == managedRunnerName ||
 			slices.Contains(live.Spec.APIServer.AllowedServiceAccounts, rejectedSA); suffix++ {
 			rejectedSA = fmt.Sprintf("not-allowlisted-runner-%d", suffix)
 		}
