@@ -282,11 +282,11 @@ type APIServer struct {
 	// DSPO-managed "pipeline-runner-<dspa-name>" ServiceAccount, Role, and
 	// RoleBinding keep existing and stay allowed, so recurring runs created
 	// before the switch (which persist and resubmit their resolved
-	// ServiceAccount) keep working. When unset, defaults to
-	// "pipeline-runner-<dspa-name>", which DSPO creates and binds.
+	// ServiceAccount) keep working. When unset, empty, or whitespace-only,
+	// defaults to "pipeline-runner-<dspa-name>", which DSPO creates and binds.
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxLength=253
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	// +kubebuilder:validation:Pattern=`^$|^\s+$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	DefaultPipelineRunnerServiceAccount string `json:"defaultPipelineRunnerServiceAccount,omitempty"`
 
 	// AllowedServiceAccounts lists the ServiceAccounts, in addition to the default

@@ -1925,3 +1925,31 @@ func TestDeployAPIServer_CustomDefaultServiceAccountIsStableAcrossReconciles(t *
 		assert.True(t, created, "%T pipeline-runner-%s should still exist after re-reconcile", obj, testDSPAName)
 	}
 }
+
+func TestExtractParams_ExplicitEmptyDefaultServiceAccountFallsBack(t *testing.T) {
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = "testdspa"
+	dspa.Namespace = "testnamespace"
+	dspa.Spec.APIServer.DefaultPipelineRunnerServiceAccount = ""
+
+	_, params, reconciler := CreateNewTestObjects()
+	ctx := context.Background()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+
+	assert.Equal(t, "pipeline-runner-testdspa", params.DefaultPipelineRunnerServiceAccount)
+	assert.Equal(t, "pipeline-runner-testdspa", params.AllowedServiceAccounts)
+}
+
+func TestExtractParams_WhitespaceOnlyDefaultServiceAccountFallsBack(t *testing.T) {
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = "testdspa"
+	dspa.Namespace = "testnamespace"
+	dspa.Spec.APIServer.DefaultPipelineRunnerServiceAccount = "   "
+
+	_, params, reconciler := CreateNewTestObjects()
+	ctx := context.Background()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+
+	assert.Equal(t, "pipeline-runner-testdspa", params.DefaultPipelineRunnerServiceAccount)
+	assert.Equal(t, "pipeline-runner-testdspa", params.AllowedServiceAccounts)
+}

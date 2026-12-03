@@ -141,10 +141,10 @@ spec:
                       DSPO-managed "pipeline-runner-<dspa-name>" ServiceAccount, Role, and
                       RoleBinding keep existing and stay allowed, so recurring runs created
                       before the switch (which persist and resubmit their resolved
-                      ServiceAccount) keep working. When unset, defaults to
-                      "pipeline-runner-<dspa-name>", which DSPO creates and binds.
+                      ServiceAccount) keep working. When unset, empty, or whitespace-only,
+                      defaults to "pipeline-runner-<dspa-name>", which DSPO creates and binds.
                     maxLength: 253
-                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    pattern: ^$|^\s+$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                     type: string
                   deploy:
                     default: true
