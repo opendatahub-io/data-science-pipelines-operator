@@ -41,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -1682,4 +1683,273 @@ func TestAPIServerMetricsUseAuthenticatedProxy(t *testing.T) {
 
 func serviceMonitorGVK() schema.GroupVersionKind {
 	return schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "ServiceMonitor"}
+}
+
+func getContainerByName(t testing.TB, containers []corev1.Container, name string) *corev1.Container {
+	t.Helper()
+	for i := range containers {
+		if containers[i].Name == name {
+			return &containers[i]
+		}
+	}
+	return nil
+}
+
+func TestExtractParams_ServiceAccountDefaults(t *testing.T) {
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = "testdspa"
+	dspa.Namespace = "testnamespace"
+
+	_, params, reconciler := CreateNewTestObjects()
+	ctx := context.Background()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+
+	assert.Equal(t, "pipeline-runner-testdspa", params.DefaultPipelineRunnerServiceAccount)
+	assert.Equal(t, "pipeline-runner-testdspa", params.AllowedServiceAccounts)
+}
+
+func TestExtractParams_CustomServiceAccounts(t *testing.T) {
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = "testdspa"
+	dspa.Namespace = "testnamespace"
+	dspa.Spec.APIServer.DefaultPipelineRunnerServiceAccount = "my-runner"
+	dspa.Spec.APIServer.AllowedServiceAccounts = []string{"my-runner", "other-runner"}
+
+	_, params, reconciler := CreateNewTestObjects()
+	ctx := context.Background()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+
+	assert.Equal(t, "my-runner", params.DefaultPipelineRunnerServiceAccount)
+	// The managed runner is always allowed so recurring runs created before
+	// the switch keep working.
+	assert.Equal(t, "my-runner,other-runner,pipeline-runner-testdspa", params.AllowedServiceAccounts)
+}
+
+func TestExtractParams_CustomDefaultServiceAccountImpliesAllowed(t *testing.T) {
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = "testdspa"
+	dspa.Namespace = "testnamespace"
+	dspa.Spec.APIServer.DefaultPipelineRunnerServiceAccount = "my-runner"
+
+	_, params, reconciler := CreateNewTestObjects()
+	ctx := context.Background()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+
+	assert.Equal(t, "my-runner", params.DefaultPipelineRunnerServiceAccount)
+	// The custom default is implicitly allowed by the API server as the
+	// default; the allowlist carries the managed name so recurring runs
+	// created before the switch keep working.
+	assert.Equal(t, "pipeline-runner-testdspa", params.AllowedServiceAccounts)
+}
+
+func TestExtractParams_EmptyAllowedServiceAccountsListFallsBackToDefault(t *testing.T) {
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = "testdspa"
+	dspa.Namespace = "testnamespace"
+	dspa.Spec.APIServer.AllowedServiceAccounts = []string{}
+
+	_, params, reconciler := CreateNewTestObjects()
+	ctx := context.Background()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+
+	assert.Equal(t, "pipeline-runner-testdspa", params.AllowedServiceAccounts)
+}
+
+func TestDeployAPIServer_ServiceAccountEnvVars(t *testing.T) {
+	testNamespace := "testnamespace"
+	testDSPAName := "testdspa"
+	expectedAPIServerName := apiServerDefaultResourceNamePrefix + testDSPAName
+
+	customDSPA := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	customDSPA.Name = testDSPAName
+	customDSPA.Namespace = testNamespace
+	customDSPA.Spec.APIServer.DefaultPipelineRunnerServiceAccount = "my-runner"
+	customDSPA.Spec.APIServer.AllowedServiceAccounts = []string{"my-runner", "other-runner"}
+
+	defaultDSPA := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	defaultDSPA.Name = testDSPAName
+	defaultDSPA.Namespace = testNamespace
+
+	tests := []struct {
+		name           string
+		dspa           *dspav1.DataSciencePipelinesApplication
+		wantDefaultSA  string
+		wantAllowedSAs string
+	}{
+		{
+			name:           "custom service accounts",
+			dspa:           customDSPA,
+			wantDefaultSA:  "my-runner",
+			wantAllowedSAs: "my-runner,other-runner,pipeline-runner-testdspa",
+		},
+		{
+			name:           "defaults when unset",
+			dspa:           defaultDSPA,
+			wantDefaultSA:  "pipeline-runner-" + testDSPAName,
+			wantAllowedSAs: "pipeline-runner-" + testDSPAName,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, params, reconciler := CreateNewTestObjects()
+			require.NoError(t, params.ExtractParams(ctx, tt.dspa, reconciler.Client, reconciler.Log))
+			require.NoError(t, reconciler.ReconcileAPIServer(ctx, tt.dspa, params))
+
+			deployment := &appsv1.Deployment{}
+			created, err := reconciler.IsResourceCreated(ctx, deployment, expectedAPIServerName, testNamespace)
+			require.True(t, created)
+			require.NoError(t, err)
+
+			container := getContainerByName(t, deployment.Spec.Template.Spec.Containers, "ds-pipeline-api-server")
+			defaultSA, found := getEnvValue(t, container, "DEFAULTPIPELINERUNNERSERVICEACCOUNT")
+			require.True(t, found)
+			assert.Equal(t, tt.wantDefaultSA, defaultSA)
+			allowedSAs, found := getEnvValue(t, container, "ALLOWEDSERVICEACCOUNTS")
+			require.True(t, found)
+			assert.Equal(t, tt.wantAllowedSAs, allowedSAs)
+		})
+	}
+}
+
+func TestExtractParams_WhitespaceCustomDefaultServiceAccountIsTrimmed(t *testing.T) {
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = "testdspa"
+	dspa.Namespace = "testnamespace"
+	dspa.Spec.APIServer.DefaultPipelineRunnerServiceAccount = "  my-runner  "
+
+	_, params, reconciler := CreateNewTestObjects()
+	ctx := context.Background()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+
+	assert.Equal(t, "my-runner", params.DefaultPipelineRunnerServiceAccount)
+	assert.Equal(t, "pipeline-runner-testdspa", params.AllowedServiceAccounts)
+}
+
+func TestDeployAPIServer_CustomDefaultServiceAccountKeepsManagedRunnerRBAC(t *testing.T) {
+	testNamespace := "testnamespace"
+	testDSPAName := "testdspa"
+
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = testDSPAName
+	dspa.Namespace = testNamespace
+	dspa.Spec.APIServer.DefaultPipelineRunnerServiceAccount = "my-runner"
+
+	ctx, params, reconciler := CreateNewTestObjects()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+	require.NoError(t, reconciler.ReconcileAPIServer(ctx, dspa, params))
+
+	// The managed runner RBAC must keep existing so recurring runs created
+	// before the switch keep working.
+	for _, obj := range []ctrlclient.Object{
+		&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{},
+	} {
+		created, err := reconciler.IsResourceCreated(ctx, obj, "pipeline-runner-"+testDSPAName, testNamespace)
+		require.NoError(t, err)
+		assert.True(t, created, "%T pipeline-runner-%s should exist", obj, testDSPAName)
+	}
+}
+func TestExtractParams_AllowedServiceAccountsDeduplicatesManagedName(t *testing.T) {
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = "testdspa"
+	dspa.Namespace = "testnamespace"
+	// The padded managed name must be trimmed before deduplication.
+	dspa.Spec.APIServer.AllowedServiceAccounts = []string{" pipeline-runner-testdspa ", "extra-runner"}
+
+	_, params, reconciler := CreateNewTestObjects()
+	ctx := context.Background()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+
+	assert.Equal(t, "extra-runner,pipeline-runner-testdspa", params.AllowedServiceAccounts)
+}
+
+func TestExtractParams_ExplicitManagedDefaultServiceAccount(t *testing.T) {
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = "testdspa"
+	dspa.Namespace = "testnamespace"
+	dspa.Spec.APIServer.DefaultPipelineRunnerServiceAccount = "pipeline-runner-testdspa"
+
+	_, params, reconciler := CreateNewTestObjects()
+	ctx := context.Background()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+
+	assert.Equal(t, "pipeline-runner-testdspa", params.DefaultPipelineRunnerServiceAccount)
+	assert.Equal(t, "pipeline-runner-testdspa", params.AllowedServiceAccounts)
+}
+
+func TestDeployAPIServer_CustomDefaultServiceAccountIsStableAcrossReconciles(t *testing.T) {
+	testNamespace := "testnamespace"
+	testDSPAName := "testdspa"
+	expectedAPIServerName := apiServerDefaultResourceNamePrefix + testDSPAName
+
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = testDSPAName
+	dspa.Namespace = testNamespace
+	dspa.Spec.APIServer.DefaultPipelineRunnerServiceAccount = "my-runner"
+	dspa.Spec.APIServer.AllowedServiceAccounts = []string{"my-runner", "extra-runner"}
+
+	ctx, params, reconciler := CreateNewTestObjects()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+	require.NoError(t, reconciler.ReconcileAPIServer(ctx, dspa, params))
+
+	readEnv := func() (defaultSA, allowedSAs string) {
+		deployment := &appsv1.Deployment{}
+		created, err := reconciler.IsResourceCreated(ctx, deployment, expectedAPIServerName, testNamespace)
+		require.True(t, created)
+		require.NoError(t, err)
+		container := getContainerByName(t, deployment.Spec.Template.Spec.Containers, "ds-pipeline-api-server")
+		defaultSA, found := getEnvValue(t, container, "DEFAULTPIPELINERUNNERSERVICEACCOUNT")
+		require.True(t, found)
+		allowedSAs, found = getEnvValue(t, container, "ALLOWEDSERVICEACCOUNTS")
+		require.True(t, found)
+		return defaultSA, allowedSAs
+	}
+
+	firstDefaultSA, firstAllowedSAs := readEnv()
+	require.Equal(t, "my-runner", firstDefaultSA)
+	require.Equal(t, "my-runner,extra-runner,pipeline-runner-"+testDSPAName, firstAllowedSAs)
+
+	// A second reconcile of the same CR must not revert the values or remove
+	// the managed runner RBAC.
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+	require.NoError(t, reconciler.ReconcileAPIServer(ctx, dspa, params))
+
+	secondDefaultSA, secondAllowedSAs := readEnv()
+	assert.Equal(t, firstDefaultSA, secondDefaultSA)
+	assert.Equal(t, firstAllowedSAs, secondAllowedSAs)
+
+	for _, obj := range []ctrlclient.Object{
+		&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{},
+	} {
+		created, err := reconciler.IsResourceCreated(ctx, obj, "pipeline-runner-"+testDSPAName, testNamespace)
+		require.NoError(t, err)
+		assert.True(t, created, "%T pipeline-runner-%s should still exist after re-reconcile", obj, testDSPAName)
+	}
+}
+
+func TestExtractParams_ExplicitEmptyDefaultServiceAccountFallsBack(t *testing.T) {
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = "testdspa"
+	dspa.Namespace = "testnamespace"
+	dspa.Spec.APIServer.DefaultPipelineRunnerServiceAccount = ""
+
+	_, params, reconciler := CreateNewTestObjects()
+	ctx := context.Background()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+
+	assert.Equal(t, "pipeline-runner-testdspa", params.DefaultPipelineRunnerServiceAccount)
+	assert.Equal(t, "pipeline-runner-testdspa", params.AllowedServiceAccounts)
+}
+
+func TestExtractParams_WhitespaceOnlyDefaultServiceAccountFallsBack(t *testing.T) {
+	dspa := testutil.CreateDSPAWithManagedPipelines("my-img:tag", nil, nil)
+	dspa.Name = "testdspa"
+	dspa.Namespace = "testnamespace"
+	dspa.Spec.APIServer.DefaultPipelineRunnerServiceAccount = "   "
+
+	_, params, reconciler := CreateNewTestObjects()
+	ctx := context.Background()
+	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+
+	assert.Equal(t, "pipeline-runner-testdspa", params.DefaultPipelineRunnerServiceAccount)
+	assert.Equal(t, "pipeline-runner-testdspa", params.AllowedServiceAccounts)
 }

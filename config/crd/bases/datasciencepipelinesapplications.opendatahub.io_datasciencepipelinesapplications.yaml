@@ -44,6 +44,22 @@ spec:
                   deploy: true
                 description: DS Pipelines API Server configuration.
                 properties:
+                  allowedServiceAccounts:
+                    description: |-
+                      AllowedServiceAccounts lists the ServiceAccounts, in addition to the
+                      configured default pipeline runner ServiceAccount, that pipeline runs may
+                      specify via serviceAccountName. The ServiceAccounts are not created by
+                      DSPO: they must already exist in the namespace of this DSPA, with
+                      whatever RBAC the pipeline workloads require. The DSPO-managed
+                      "pipeline-runner-<dspa-name>" ServiceAccount is always allowed, whether
+                      or not it is listed, alongside the configured default. When unset, only
+                      the configured default and the managed runner are allowed.
+                    items:
+                      maxLength: 253
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
+                    maxItems: 100
+                    type: array
                   argoDriverImage:
                     description: Driver image used during pipeline execution.
                     type: string
@@ -117,6 +133,20 @@ spec:
                       name:
                         type: string
                     type: object
+                  defaultPipelineRunnerServiceAccount:
+                    description: |-
+                      DefaultPipelineRunnerServiceAccount is the ServiceAccount used by pipeline runs
+                      that do not specify one. The ServiceAccount is not created by DSPO: it must
+                      already exist in the namespace of this DSPA, with whatever RBAC the pipeline
+                      workloads require. Changing this field only affects new runs: the
+                      DSPO-managed "pipeline-runner-<dspa-name>" ServiceAccount, Role, and
+                      RoleBinding keep existing and stay allowed, so recurring runs created
+                      before the switch (which persist and resubmit their resolved
+                      ServiceAccount) keep working. When unset, empty, or whitespace-only,
+                      defaults to "pipeline-runner-<dspa-name>", which DSPO creates and binds.
+                    maxLength: 253
+                    pattern: ^$|^\s+$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
                   deploy:
                     default: true
                     description: 'Enable DS Pipelines Operator management of DSP API

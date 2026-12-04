@@ -27,6 +27,7 @@ import (
 	"math/big"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -88,6 +89,12 @@ type DSPAParams struct {
 	ObjectStorageConnection
 	CredentialsMode           *dspa.CredentialsMode
 	ServiceAccountAnnotations map[string]string
+	// DefaultPipelineRunnerServiceAccount is the resolved value of the
+	// DEFAULTPIPELINERUNNERSERVICEACCOUNT apiserver env var.
+	DefaultPipelineRunnerServiceAccount string
+	// AllowedServiceAccounts is the resolved comma-separated value of the
+	// ALLOWEDSERVICEACCOUNTS apiserver env var.
+	AllowedServiceAccounts string
 
 	// TLS
 	// The CA bundle path used by API server
@@ -871,6 +878,33 @@ func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePip
 	p.ProxyConfig = dsp.Spec.Proxy
 	p.resolvedMLflowEndpoint = ""
 	p.ServiceAccountAnnotations = dsp.Spec.ServiceAccountAnnotations
+
+	// Resolve the pipeline runner ServiceAccount env vars. An unset or empty
+	// custom value falls back to the DSPO-managed "pipeline-runner-<dspa-name>"
+	// ServiceAccount. The managed runner is always in the allowed list: KFP
+	// persists the resolved runner on recurring runs and resubmits it on every
+	// trigger, so removing it from the allowlist would break existing
+	// schedules after a default switch.
+	managedRunner := "pipeline-runner-" + dsp.Name
+	p.DefaultPipelineRunnerServiceAccount = managedRunner
+	p.AllowedServiceAccounts = managedRunner
+	if p.APIServer != nil {
+		if custom := strings.TrimSpace(p.APIServer.DefaultPipelineRunnerServiceAccount); custom != "" {
+			p.DefaultPipelineRunnerServiceAccount = custom
+		}
+		if len(p.APIServer.AllowedServiceAccounts) > 0 {
+			allowed := make([]string, 0, len(p.APIServer.AllowedServiceAccounts)+1)
+			for _, sa := range p.APIServer.AllowedServiceAccounts {
+				sa = strings.TrimSpace(sa)
+				if sa == "" || sa == managedRunner || slices.Contains(allowed, sa) {
+					continue
+				}
+				allowed = append(allowed, sa)
+			}
+			allowed = append(allowed, managedRunner)
+			p.AllowedServiceAccounts = strings.Join(allowed, ",")
+		}
+	}
 
 	// Extract CredentialsMode from ExternalStorage
 	externalObjectStorageEnabled := dsp.Spec.ObjectStorage != nil && dsp.Spec.ObjectStorage.ExternalStorage != nil
