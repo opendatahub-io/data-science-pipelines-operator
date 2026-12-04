@@ -289,13 +289,14 @@ type APIServer struct {
 	// +kubebuilder:validation:Pattern=`^$|^\s+$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	DefaultPipelineRunnerServiceAccount string `json:"defaultPipelineRunnerServiceAccount,omitempty"`
 
-	// AllowedServiceAccounts lists the ServiceAccounts, in addition to the default
-	// pipeline runner ServiceAccount, that pipeline runs may specify via
-	// serviceAccountName. The ServiceAccounts are not created by DSPO: they must
-	// already exist in the namespace of this DSPA, with whatever RBAC the pipeline
-	// workloads require. The DSPO-managed "pipeline-runner-<dspa-name>"
-	// ServiceAccount is always allowed, whether it is listed. When unset,
-	// only the default pipeline runner ServiceAccount is allowed.
+	// AllowedServiceAccounts lists the ServiceAccounts, in addition to the
+	// configured default pipeline runner ServiceAccount, that pipeline runs may
+	// specify via serviceAccountName. The ServiceAccounts are not created by
+	// DSPO: they must already exist in the namespace of this DSPA, with
+	// whatever RBAC the pipeline workloads require. The DSPO-managed
+	// "pipeline-runner-<dspa-name>" ServiceAccount is always allowed, whether
+	// or not it is listed, alongside the configured default. When unset, only
+	// the configured default and the managed runner are allowed.
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxItems=100
 	// +kubebuilder:validation:items:MaxLength=253
