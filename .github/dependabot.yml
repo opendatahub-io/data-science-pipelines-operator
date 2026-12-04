@@ -13,6 +13,29 @@ updates:
     # Include indirect/transitive dependencies.
     allow:
       - dependency-type: "all"
+    # The k8s.io modules must move together: bumping one alone breaks module
+    # resolution (e.g. k8s.io/client-go needing a k8s.io/api package that
+    # does not exist at the pinned version), which fails the whole update.
+    groups:
+      kubernetes:
+        patterns:
+          - "k8s.io/*"
+    # These modules moved to new import paths upstream (cel-go to
+    # cel.dev/cel-go, go-ini to gopkg.in/ini.v1); updating them needs source
+    # changes, so Dependabot cannot ever resolve them. Ignore their version
+    # updates until the module paths are migrated; security updates stay
+    # enabled (update-types scoping exempts them from the ignore).
+    ignore:
+      - dependency-name: "github.com/google/cel-go"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-name: "github.com/go-ini/ini"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
 
   - package-ecosystem: github-actions
     directory: /
