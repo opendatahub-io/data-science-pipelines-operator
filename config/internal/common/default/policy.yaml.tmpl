@@ -115,14 +115,6 @@ spec:
         - protocol: TCP
           port: {{ .ObjectStorageEgressPort }}
         {{ end }}
-    - ports:
-        - protocol: TCP
-          port: {{ .MLMD.GRPC.Port }}
-      to:
-        - podSelector:
-            matchLabels:
-              app: ds-pipeline-metadata-grpc-{{ .Name }}
-              component: data-science-pipelines
     {{ range .ProxyEgressPorts }}
     - ports:
         - protocol: TCP
