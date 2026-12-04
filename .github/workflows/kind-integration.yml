@@ -91,7 +91,7 @@ jobs:
       - name: Deploy MLflow
         if: matrix.test-mode == 'legacy'
         id: deploy-mlflow
-        uses: opendatahub-io/mlflow-operator/.github/actions/deploy@ec59b7c996ef4d14c448254132e21bd85fd1c28f
+        uses: opendatahub-io/mlflow-operator/.github/actions/deploy@2764c445ab928adca51a1c17601007c0db5c008b
         with:
           namespace: opendatahub
           mlflow_image: quay.io/opendatahub/mlflow:odh-stable-490cd77b5b697a8ad0c5a84272983f668b961524
