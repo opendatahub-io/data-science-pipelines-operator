@@ -23,10 +23,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
+	argoassets "github.com/opendatahub-io/data-science-pipelines-operator/config/argo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
 )
@@ -276,6 +279,65 @@ func parseRole(t *testing.T, path string) []rbacv1.PolicyRule {
 	var role rbacv1.ClusterRole
 	assert.NoError(t, yaml.Unmarshal(data, &role))
 	return role.Rules
+}
+
+func TestOperatorRolesOmitUnusedPermissions(t *testing.T) {
+	const dspa = "datasciencepipelinesapplications.opendatahub.io/datasciencepipelinesapplications"
+	perms := loadOperatorPermissions(t)
+	for _, permission := range []string{
+		"/secrets/patch",
+		dspa + "/create",
+		dspa + "/patch",
+		dspa + "/status/get",
+		dspa + "/status/patch",
+	} {
+		assert.False(t, perms[permission], "unexpected operator permission %q", permission)
+	}
+	assert.Contains(t, perms, dspa+"/update")
+	assert.Contains(t, perms, dspa+"/status/update")
+
+	for permission := range perms {
+		assert.False(t, strings.HasPrefix(permission, "/persistentvolumes/"), "unexpected operator permission %q", permission)
+	}
+}
+
+func TestOperatorClusterRoleAccessIsScoped(t *testing.T) {
+	rules := append(parseRole(t, "../config/rbac/role.yaml"), parseRole(t, "../config/rbac/argo_role.yaml")...)
+	var clusterRoleRules []rbacv1.PolicyRule
+	for _, rule := range rules {
+		if slices.Contains(rule.APIGroups, rbacv1.GroupName) && slices.Contains(rule.Resources, "clusterroles") {
+			clusterRoleRules = append(clusterRoleRules, rule)
+		}
+	}
+
+	assets, err := argoassets.Objects("test-namespace")
+	require.NoError(t, err)
+	wantNames := map[string]bool{k8sWebhookName: true}
+	for _, asset := range assets {
+		if asset.GetKind() == "ClusterRole" {
+			wantNames[asset.GetName()] = true
+		}
+	}
+	for _, verb := range []string{"get", "update", "delete"} {
+		names := make(map[string]bool)
+		for _, rule := range clusterRoleRules {
+			if !slices.Contains(rule.Verbs, verb) {
+				continue
+			}
+			assert.NotEmpty(t, rule.ResourceNames, "operator can %s arbitrary ClusterRoles", verb)
+			for _, name := range rule.ResourceNames {
+				names[name] = true
+			}
+		}
+		assert.Equal(t, wantNames, names, "allowed ClusterRole names for %s", verb)
+	}
+
+	for _, verb := range []string{"create", "list", "watch"} {
+		allowed := slices.ContainsFunc(clusterRoleRules, func(rule rbacv1.PolicyRule) bool {
+			return len(rule.ResourceNames) == 0 && slices.Contains(rule.Verbs, verb)
+		})
+		assert.True(t, allowed, "operator needs ClusterRole %s without a name restriction", verb)
+	}
 }
 
 func assertPermissionsCovered(t *testing.T, operatorPerms map[string]bool, rules []rbacv1.PolicyRule) {
