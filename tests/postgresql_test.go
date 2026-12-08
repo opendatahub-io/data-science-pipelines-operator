@@ -156,5 +156,12 @@ func (suite *IntegrationTestSuite) requestPostgreSQLSmokeAPI(ctx context.Context
 		message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 		return fmt.Errorf("%s %s returned HTTP %d: %s", method, path, response.StatusCode, message)
 	}
-	return json.NewDecoder(response.Body).Decode(output)
+	responseData, err := io.ReadAll(io.LimitReader(response.Body, maxHTTPResponseBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(responseData) > maxHTTPResponseBytes {
+		return fmt.Errorf("%s %s response exceeds %d bytes", method, path, maxHTTPResponseBytes)
+	}
+	return json.Unmarshal(responseData, output)
 }
