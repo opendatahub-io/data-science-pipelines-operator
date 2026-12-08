@@ -18,6 +18,7 @@ package controllers
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -158,7 +159,7 @@ func postgreSQLHealthCheckConfig(db DBConnection, password string, options map[s
 		"sslnegotiation":       {"postgres"},
 		"target_session_attrs": {"any"},
 	}
-	if params.Get("sslmode") == "verify-full" {
+	if params.Get("sslmode") == "verify-full" && len(caCerts) == 0 {
 		params.Set("sslrootcert", "system")
 	}
 	connectTimeout := options["connect_timeout"]
@@ -175,7 +176,9 @@ func postgreSQLHealthCheckConfig(db DBConnection, password string, options map[s
 	if cfg.TLSConfig != nil {
 		cfg.TLSConfig.MinVersion = tls.VersionTLS12
 	}
-	if params.Get("sslmode") == "verify-full" {
+	if params.Get("sslmode") == "verify-full" && len(caCerts) > 0 {
+		// Match the API server's trust when it uses the mounted CA bundle.
+		cfg.TLSConfig.RootCAs = x509.NewCertPool()
 		for _, pem := range caCerts {
 			if !cfg.TLSConfig.RootCAs.AppendCertsFromPEM(pem) {
 				return nil, errors.New("PostgreSQL TLS configuration contains an invalid CA certificate")
@@ -205,11 +208,18 @@ func checkPostgreSQL(db DBConnection, password string, options map[string]string
 	defer conn.Close(ctx)
 
 	const query = `SELECT pg_catalog.has_schema_privilege(oid, 'USAGE'),
-		pg_catalog.has_schema_privilege(oid, 'CREATE')
+		pg_catalog.has_schema_privilege(oid, 'CREATE'),
+		pg_catalog.current_setting('transaction_read_only') = 'on'
 		FROM pg_catalog.pg_namespace WHERE nspname::text = $1`
-	var canUseSchema, canCreateInSchema bool
-	err = conn.QueryRow(ctx, query, db.Schema).Scan(&canUseSchema, &canCreateInSchema)
-	return postgreSQLSchemaCheckResult(db, canUseSchema, canCreateInSchema, err)
+	var canUseSchema, canCreateInSchema, readOnly bool
+	err = conn.QueryRow(ctx, query, db.Schema).Scan(&canUseSchema, &canCreateInSchema, &readOnly)
+	if err := postgreSQLSchemaCheckResult(db, canUseSchema, canCreateInSchema, err); err != nil {
+		return err
+	}
+	if readOnly {
+		return fmt.Errorf("PostgreSQL session for database %q is read-only and must allow writes", db.DBName)
+	}
+	return nil
 }
 
 func postgreSQLSchemaCheckResult(db DBConnection, canUseSchema, canCreateInSchema bool, err error) error {
@@ -241,6 +251,10 @@ func postgreSQLConnectionError(err error, database string) error {
 		case pgErr.Code == "42501":
 			return fmt.Errorf("PostgreSQL role cannot connect to database %q", database)
 		}
+	}
+	// pgx can surface TLS handshake errors during the PostgreSQL startup write.
+	if strings.Contains(err.Error(), "tls: protocol version not supported") {
+		return errors.New("PostgreSQL TLS protocol version mismatch. The endpoint must support TLS 1.2 or newer.")
 	}
 	var certErr *tls.CertificateVerificationError
 	// pgx reports a server's refusal to negotiate TLS as an untyped error.

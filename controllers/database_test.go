@@ -20,6 +20,7 @@ package controllers
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"os"
 	"testing"
@@ -123,6 +124,16 @@ func TestPostgreSQLHealthCheckConfig(t *testing.T) {
 	assert.Equal(t, db.Host, cfg.TLSConfig.ServerName)
 	assert.False(t, cfg.TLSConfig.InsecureSkipVerify)
 	assert.Empty(t, cfg.Fallbacks)
+	bundleRoots := x509.NewCertPool()
+	require.True(t, bundleRoots.AppendCertsFromPEM(ca))
+	assert.True(t, cfg.TLSConfig.RootCAs.Equal(bundleRoots), "the probe must trust only the mounted CA bundle")
+
+	cfg, err = postgreSQLHealthCheckConfig(db, password, options, nil)
+	require.NoError(t, err)
+	systemRoots, err := x509.SystemCertPool()
+	require.NoError(t, err)
+	assert.True(t, cfg.TLSConfig.RootCAs.Equal(systemRoots), "the probe must use system roots when there is no bundle")
+
 	_, err = postgreSQLHealthCheckConfig(db, password, options, [][]byte{[]byte("invalid PEM")})
 	require.ErrorContains(t, err, "invalid CA certificate")
 
@@ -143,6 +154,7 @@ func TestPostgreSQLConnectionError(t *testing.T) {
 		{&pgconn.PgError{Code: "3D000"}, `database "pipelines" does not exist`},
 		{&pgconn.PgError{Code: "42501"}, `role cannot connect to database "pipelines"`},
 		{&tls.CertificateVerificationError{}, "TLS negotiation or certificate verification failed"},
+		{fmt.Errorf("failed to write startup message: remote error: tls: protocol version not supported"), "TLS protocol version mismatch. The endpoint must support TLS 1.2 or newer."},
 		{context.DeadlineExceeded, "timed out"},
 	} {
 		t.Run(tt.want, func(t *testing.T) {
