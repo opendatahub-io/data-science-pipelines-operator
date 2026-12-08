@@ -67,6 +67,7 @@ type DSPAParams struct {
 	SampleConfigJSON                      string
 	ScheduledWorkflow                     *dspa.ScheduledWorkflow
 	ScheduledWorkflowDefaultResourceName  string
+	ScheduledWorkflowReplicas             *int32
 	PersistenceAgent                      *dspa.PersistenceAgent
 	PersistentAgentDefaultResourceName    string
 	WorkflowControllerDefaultResourceName string
@@ -78,6 +79,7 @@ type DSPAParams struct {
 	CustomKfpLauncherConfigMapData        string
 	APIServerWorkspaceJSON                string
 	WebhookAnnotations                    map[string]string
+	MLMDRuntimeDB                         *dspa.ExternalDB
 	DBConnection
 	ObjectStorageConnection
 	CredentialsMode           *dspa.CredentialsMode
@@ -370,12 +372,16 @@ func (p *DSPAParams) SetupDBParams(ctx context.Context, dsp *dspa.DataSciencePip
 
 	usingExternalDB := p.UsingExternalDB(dsp)
 	if usingExternalDB {
+		external := dsp.Spec.Database.ExternalDB
+		if p.MLMDRuntimeDB != nil {
+			external = p.MLMDRuntimeDB
+		}
 		// Assume validation for CR ensures these values exist
-		p.DBConnection.Host = dsp.Spec.Database.ExternalDB.Host
-		p.DBConnection.Port = dsp.Spec.Database.ExternalDB.Port
-		p.DBConnection.Username = dsp.Spec.Database.ExternalDB.Username
-		p.DBConnection.DBName = dsp.Spec.Database.ExternalDB.DBName
-		p.DBConnection.CredentialsSecret = dsp.Spec.Database.ExternalDB.PasswordSecret
+		p.DBConnection.Host = external.Host
+		p.DBConnection.Port = external.Port
+		p.DBConnection.Username = external.Username
+		p.DBConnection.DBName = external.DBName
+		p.DBConnection.CredentialsSecret = external.PasswordSecret
 
 		// Assume default external connection is tls enabled
 		// user can override this via CustomExtraParams field
@@ -391,7 +397,7 @@ func (p *DSPAParams) SetupDBParams(ctx context.Context, dsp *dspa.DataSciencePip
 
 		// Retreive DB Password from specified secret.  Ignore error if the secret simply doesn't exist (will be created later)
 		password, err := p.RetrieveSecret(ctx, client, p.DBConnection.CredentialsSecret.Name, p.DBConnection.CredentialsSecret.Key, log)
-		if err != nil && !apierrs.IsNotFound(err) {
+		if err != nil && (p.MLMDRuntimeDB != nil || !apierrs.IsNotFound(err)) {
 			log.Error(err, "Unexpected error encountered while fetching Database Secret")
 			return err
 		}

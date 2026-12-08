@@ -627,8 +627,119 @@ func (c *CredentialsMode) IsFromEnv() bool {
 
 type DSPAStatus struct {
 	// +kubebuilder:validation:Optional
-	Components ComponentStatus    `json:"components,omitempty"`
-	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	Components  ComponentStatus    `json:"components,omitempty"`
+	Conditions  []metav1.Condition `json:"conditions,omitempty"`
+	MLMDUpgrade *MLMDUpgradeStatus `json:"mlmdUpgrade,omitempty"`
+}
+
+// MLMDUpgradePhase describes the user-visible state of a legacy MLMD upgrade.
+// +kubebuilder:validation:Enum=Queued;PreflightBlocked;Draining;Deferred;Migrating;Validating;Reopening;Failed;Complete
+type MLMDUpgradePhase string
+
+const (
+	MLMDUpgradeQueued           MLMDUpgradePhase = "Queued"
+	MLMDUpgradePreflightBlocked MLMDUpgradePhase = "PreflightBlocked"
+	MLMDUpgradeDraining         MLMDUpgradePhase = "Draining"
+	MLMDUpgradeDeferred         MLMDUpgradePhase = "Deferred"
+	MLMDUpgradeMigrating        MLMDUpgradePhase = "Migrating"
+	MLMDUpgradeValidating       MLMDUpgradePhase = "Validating"
+	MLMDUpgradeReopening        MLMDUpgradePhase = "Reopening"
+	MLMDUpgradeFailed           MLMDUpgradePhase = "Failed"
+	MLMDUpgradeComplete         MLMDUpgradePhase = "Complete"
+)
+
+// MLMDUpgradeStatus reports cutover progress independently of KFP availability.
+// Credentials and private backup or runtime evidence are kept outside DSPA status.
+type MLMDUpgradeStatus struct {
+	Phase             MLMDUpgradePhase `json:"phase"`
+	Reason            string           `json:"reason"`
+	Message           string           `json:"message,omitempty"`
+	LegacyAPIServing  bool             `json:"legacyAPIServing"`
+	MaintenanceActive bool             `json:"maintenanceActive"`
+	// TrafficFingerprint binds the OpenShift qualification receipt to the observed ingress configuration.
+	TrafficFingerprint string `json:"trafficFingerprint,omitempty"`
+	// FailedPrewriteProfileUID blocks automatic retries after pre-write rollback.
+	FailedPrewriteProfileUID string `json:"failedPrewriteProfileUID,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	ActiveRunCount           *int32              `json:"activeRunCount,omitempty"`
+	ActiveRunCountObservedAt *metav1.Time        `json:"activeRunCountObservedAt,omitempty"`
+	Attempt                  *MLMDUpgradeAttempt `json:"attempt,omitempty"`
+}
+
+// MLMDUpgradeAttempt is the durable identity of work owned by the migration controller.
+type MLMDUpgradeAttempt struct {
+	ID               string                   `json:"id"`
+	DSPAUID          string                   `json:"dspaUID"`
+	Step             string                   `json:"step"`
+	TargetImage      string                   `json:"targetImage"`
+	InputFingerprint string                   `json:"inputFingerprint"`
+	DatabaseIdentity string                   `json:"databaseIdentity,omitempty"`
+	FreshCandidate   bool                     `json:"freshCandidate,omitempty"`
+	SourceAPI        *MLMDUpgradeDeployment   `json:"sourceAPI,omitempty"`
+	Scheduler        *MLMDUpgradeDeployment   `json:"scheduler,omitempty"`
+	Job              *MLMDUpgradeJob          `json:"job,omitempty"`
+	Drain            *MLMDDrainCheckpoint     `json:"drain,omitempty"`
+	Prewrite         *MLMDPrewriteCheckpoint  `json:"prewrite,omitempty"`
+	Postwrite        *MLMDPostwriteCheckpoint `json:"postwrite,omitempty"`
+}
+
+// MLMDPostwriteCheckpoint is the durable authorization to write to the fenced database.
+type MLMDPostwriteCheckpoint struct {
+	AuthorizedAt       metav1.Time     `json:"authorizedAt"`
+	Generation         int64           `json:"generation"`
+	Migration          MLMDUpgradeJob  `json:"migration"`
+	MigrationSecretUID string          `json:"migrationSecretUID"`
+	RuntimeSecretUID   string          `json:"runtimeSecretUID"`
+	CandidateUID       string          `json:"candidateUID,omitempty"`
+	CandidatePodUID    string          `json:"candidatePodUID,omitempty"`
+	SmokeJobUID        string          `json:"smokeJobUID,omitempty"`
+	Check              *MLMDUpgradeJob `json:"check,omitempty"`
+}
+
+// MLMDPrewriteCheckpoint binds the legacy shutdown and reversible database work
+// to the prepared release inputs. It never authorizes migration writes.
+type MLMDPrewriteCheckpoint struct {
+	Generation    int64                    `json:"generation,omitempty"`
+	ProfileUID    string                   `json:"profileUID"`
+	SecretUID     string                   `json:"secretUID"`
+	ReadSecretUID string                   `json:"readSecretUID"`
+	APISpecDigest string                   `json:"apiSpecDigest"`
+	Deadline      metav1.Time              `json:"deadline"`
+	Job           *MLMDUpgradeJob          `json:"job,omitempty"`
+	FenceSnapshot *MLMDMaintenanceArtifact `json:"fenceSnapshot,omitempty"`
+	Backup        *MLMDMaintenanceArtifact `json:"backup,omitempty"`
+	FenceStarted  bool                     `json:"fenceStarted,omitempty"`
+	HoldOnRestore bool                     `json:"holdOnRestore,omitempty"`
+}
+
+type MLMDMaintenanceArtifact struct {
+	VersionID string `json:"versionID"`
+	Digest    string `json:"digest"`
+}
+
+// MLMDDrainCheckpoint holds the references needed to undo reversible drain.
+// The original Route fields are stored in the protected operator namespace.
+type MLMDDrainCheckpoint struct {
+	QualificationUID string          `json:"qualificationUID"`
+	SnapshotUID      string          `json:"snapshotUID,omitempty"`
+	ScheduleDigest   string          `json:"scheduleDigest,omitempty"`
+	HistoricalDigest string          `json:"historicalDigest,omitempty"`
+	MaintenanceImage string          `json:"maintenanceImage"`
+	CheckAccount     string          `json:"checkAccount"`
+	Check            *MLMDUpgradeJob `json:"check,omitempty"`
+	SchedulerPaused  bool            `json:"schedulerPaused,omitempty"`
+	NextCheckAt      *metav1.Time    `json:"nextCheckAt,omitempty"`
+}
+
+type MLMDUpgradeDeployment struct {
+	Name     string `json:"name"`
+	UID      string `json:"uid"`
+	Replicas int32  `json:"replicas"`
+}
+
+type MLMDUpgradeJob struct {
+	Name string `json:"name"`
+	UID  string `json:"uid,omitempty"`
 }
 
 type ComponentStatus struct {

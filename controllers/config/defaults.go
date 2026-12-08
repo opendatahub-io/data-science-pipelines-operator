@@ -33,6 +33,7 @@ import (
 const (
 	DSPV2VersionString        = "v2"
 	DSPVersionk8sLabel        = "dsp-version"
+	MLMDCheckLabel            = "datasciencepipelinesapplications.opendatahub.io/mlmd-check"
 	DSPComponentk8sLabel      = "component"
 	DSPComponentk8sLabelValue = "data-science-pipelines"
 )

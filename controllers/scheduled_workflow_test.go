@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func TestDeployScheduledWorkflow(t *testing.T) {
@@ -58,6 +59,7 @@ func TestDeployScheduledWorkflow(t *testing.T) {
 	// Enrich DSPA with name+namespace
 	dspa.Namespace = testNamespace
 	dspa.Name = testDSPAName
+	dspa.UID = "migrated-dspa"
 
 	// Create Context, Fake Controller and Params
 	ctx, params, reconciler := CreateNewTestObjects()
@@ -92,6 +94,19 @@ func TestDeployScheduledWorkflow(t *testing.T) {
 	scheduledWorkflowReady, err := reconciler.evaluateCondition(ctx, dspa, params.ScheduledWorkflowDefaultResourceName, config.ScheduledWorkflowReady)
 	assert.Equal(t, "Deploying", scheduledWorkflowReady.Reason)
 	assert.Nil(t, err)
+
+	dspa.Spec.Database.ExternalDB = &dspav1.ExternalDB{Host: "mysql.example.test", Port: "3306", DBName: "pipelines"}
+	dspa.Status.MLMDUpgrade = &dspav1.MLMDUpgradeStatus{
+		Phase: dspav1.MLMDUpgradeComplete,
+		Attempt: &dspav1.MLMDUpgradeAttempt{
+			DSPAUID: string(dspa.UID), DatabaseIdentity: mlmdDatabaseIdentity(dspa),
+			Scheduler: &dspav1.MLMDUpgradeDeployment{Replicas: 0},
+		},
+	}
+	require.NoError(t, reconciler.ReconcileScheduledWorkflow(dspa, params))
+	require.NoError(t, reconciler.Get(ctx, client.ObjectKeyFromObject(deployment), deployment))
+	require.NotNil(t, deployment.Spec.Replicas)
+	require.Zero(t, *deployment.Spec.Replicas)
 }
 
 // The scheduled workflow controller reaches the Kubernetes API through the configured

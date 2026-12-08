@@ -93,36 +93,6 @@ func TestReconcile_PreservesDeploymentsOnTLSResolutionError(t *testing.T) {
 	}
 	require.NoError(t, reconciler.Client.Create(ctx, apiServerDep))
 
-	// Create existing MLMD Envoy Deployment
-	mlmdDep := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            fmt.Sprintf("ds-pipeline-metadata-envoy-%s", dspaName),
-			Namespace:       namespace,
-			OwnerReferences: []metav1.OwnerReference{dspaOwnerRef(dspa)},
-		},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: pointerToInt32(1),
-			Selector: &metav1.LabelSelector{
-				MatchLabels: map[string]string{"app": "mlmd-envoy"},
-			},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{"app": "mlmd-envoy"},
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Name:  "envoy",
-							Image: "envoy:v1",
-							Args:  []string{"--config=/etc/envoy/config.yaml"},
-						},
-					},
-				},
-			},
-		},
-	}
-	require.NoError(t, reconciler.Client.Create(ctx, mlmdDep))
-
 	// Create APIServer with invalid strict profile to trigger TLS error
 	// (all unsupported ciphers + strict adherence cause ExtractParams to fail)
 	apiServer := &configv1.APIServer{
@@ -173,9 +143,6 @@ func TestReconcile_PreservesDeploymentsOnTLSResolutionError(t *testing.T) {
 	require.NoError(t, reconciler.Client.Get(ctx, types.NamespacedName{Name: apiServerDep.Name, Namespace: namespace}, apiServerCheck))
 	assert.Equal(t, apiServerDep.Spec, apiServerCheck.Spec, "API-server Deployment spec should be unchanged on TLS error")
 
-	mlmdCheck := &appsv1.Deployment{}
-	err = reconciler.Client.Get(ctx, types.NamespacedName{Name: mlmdDep.Name, Namespace: namespace}, mlmdCheck)
-	assert.True(t, apierrors.IsNotFound(err), "leftover MLMD Envoy Deployment should be removed")
 }
 
 func TestReconcile_APIServerInternalErrorReturnsRetryErrorAndPreservesDeployments(t *testing.T) {
@@ -201,25 +168,9 @@ func TestReconcile_APIServerInternalErrorReturnsRetryErrorAndPreservesDeployment
 			},
 		},
 	}
-	mlmdDep := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "ds-pipeline-metadata-envoy-test-dspa-apiserver-internal-error",
-			Namespace:       dspa.Namespace,
-			OwnerReferences: []metav1.OwnerReference{dspaOwnerRef(dspa)},
-		},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: pointerToInt32(1),
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "mlmd-envoy"}},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "mlmd-envoy"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "envoy", Image: "envoy:v1", Args: []string{"--config=/etc/envoy/config.yaml"}}}},
-			},
-		},
-	}
-
 	reconciler.Client = fake.NewClientBuilder().
 		WithScheme(reconciler.Scheme).
-		WithObjects(dspa, apiServerDep, mlmdDep).
+		WithObjects(dspa, apiServerDep).
 		WithStatusSubresource(&dspav1.DataSciencePipelinesApplication{}).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, underlying client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -241,8 +192,6 @@ func TestReconcile_APIServerInternalErrorReturnsRetryErrorAndPreservesDeployment
 	current := &appsv1.Deployment{}
 	require.NoError(t, reconciler.Client.Get(ctx, types.NamespacedName{Name: apiServerDep.Name, Namespace: apiServerDep.Namespace}, current))
 	assert.Equal(t, apiServerDep.Spec, current.Spec, "API server Deployment spec should be unchanged after transient APIServer read error")
-	err = reconciler.Client.Get(ctx, types.NamespacedName{Name: mlmdDep.Name, Namespace: mlmdDep.Namespace}, &appsv1.Deployment{})
-	assert.True(t, apierrors.IsNotFound(err), "leftover MLMD Envoy Deployment should be removed")
 }
 
 // TestReconcile_AppliesTLSProfileAndAdherenceToBothDeployments fetches a live
