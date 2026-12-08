@@ -531,9 +531,25 @@ run_tests_dspa_custom_service_accounts() {
   if [ "$SKIP_DEPLOY" = true ]; then
     # With --skip-deploy the setup block never provisioned this fixture. Reuse
     # it when a previous run left it in place; otherwise there is nothing to
-    # attach the suite to, so skip it.
-    if ! kubectl get namespace "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE" >/dev/null 2>&1 \
-       || ! kubectl get dspa test-dspa-custom-sa -n "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE" >/dev/null 2>&1; then
+    # attach the suite to, so skip it. Skip only on a confirmed NotFound:
+    # other lookup failures (timeout, Forbidden) must fail the suite, not
+    # silently skip it.
+    fixture_missing() {
+      local lookup_err
+      if kubectl get "$@" -o name >/dev/null 2>/tmp/dspo-fixture-lookup.err; then
+        return 1
+      fi
+      lookup_err=$(cat /tmp/dspo-fixture-lookup.err)
+      case "$lookup_err" in
+        *NotFound*) return 0 ;;
+        *)
+          echo "Failed to look up $*: $lookup_err" >&2
+          exit 1
+          ;;
+      esac
+    }
+    if fixture_missing namespace "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE" \
+       || fixture_missing dspa test-dspa-custom-sa -n "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE"; then
       echo "Skipping custom ServiceAccounts suite: --skip-deploy set and fixture not found"
       return 0
     fi
