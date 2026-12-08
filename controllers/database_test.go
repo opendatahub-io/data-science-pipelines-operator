@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	dspav1 "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
 	"github.com/opendatahub-io/data-science-pipelines-operator/controllers/config"
@@ -89,6 +90,7 @@ func TestRejectInvalidPostgreSQLConfiguration(t *testing.T) {
 		{"reserved schema", func(db *dspav1.Database) { db.Schema = "$user" }, "externalDB.schema"},
 		{"MySQL option", func(db *dspav1.Database) { db.CustomExtraParams = new(`{"tls":"true"}`) }, "unsupported PostgreSQL parameter"},
 		{"invalid TLS mode", func(db *dspav1.Database) { db.CustomExtraParams = new(`{"sslmode":"prefer"}`) }, "customExtraParams.sslmode"},
+		{"TLS mode without certificate verification", func(db *dspav1.Database) { db.CustomExtraParams = new(`{"sslmode":"require"}`) }, "customExtraParams.sslmode must be verify-full or disable"},
 		{"null option", func(db *dspav1.Database) { db.CustomExtraParams = new(`{"application_name":null}`) }, `value for "application_name" must be a string`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -147,6 +149,32 @@ func TestPostgreSQLConnectionError(t *testing.T) {
 			err := postgreSQLConnectionError(fmt.Errorf("connecting: %w", tt.cause), "pipelines")
 			require.ErrorContains(t, err, tt.want)
 			assert.NotContains(t, err.Error(), "sensitive details")
+		})
+	}
+}
+
+func TestPostgreSQLSchemaCheckResult(t *testing.T) {
+	db := DBConnection{DBName: "pipelines", Schema: "tenant"}
+	for _, tt := range []struct {
+		name      string
+		canUse    bool
+		canCreate bool
+		queryErr  error
+		want      string
+	}{
+		{name: "missing schema", queryErr: fmt.Errorf("query: %w", pgx.ErrNoRows), want: `PostgreSQL schema "tenant" does not exist in database "pipelines"`},
+		{name: "query failed", queryErr: &pgconn.PgError{Code: "42601", Message: "sensitive details"}, want: `could not check PostgreSQL schema "tenant" in database "pipelines"`},
+		{name: "missing USAGE", canCreate: true, want: `PostgreSQL role requires USAGE on schema "tenant" in database "pipelines"`},
+		{name: "missing CREATE", canUse: true, want: `PostgreSQL role requires CREATE on schema "tenant" in database "pipelines"`},
+		{name: "allowed", canUse: true, canCreate: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := postgreSQLSchemaCheckResult(db, tt.canUse, tt.canCreate, tt.queryErr)
+			if tt.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tt.want)
 		})
 	}
 }

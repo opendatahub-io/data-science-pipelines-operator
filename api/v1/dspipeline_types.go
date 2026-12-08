@@ -417,6 +417,9 @@ type ExternalDB struct {
 	// +kubebuilder:validation:Enum=mysql;postgresql
 	Engine DatabaseEngine `json:"engine,omitempty"`
 	// PostgreSQL schema. Defaults to public when omitted.
+	// If multiple DSPAs share a database, configure a distinct, pre-created
+	// schema for each DSPA and use a database role with access limited to that schema.
+	// +kubebuilder:validation:MaxLength=63
 	Schema string `json:"schema,omitempty"`
 	// +kubebuilder:validation:Required
 	Host string `json:"host"`

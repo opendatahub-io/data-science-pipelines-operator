@@ -602,7 +602,11 @@ spec:
                           when omitted.
                         type: string
                       schema:
-                        description: PostgreSQL schema. Defaults to public when omitted.
+                        description: |-
+                          PostgreSQL schema. Defaults to public when omitted.
+                          If multiple DSPAs share a database, configure a distinct, pre-created
+                          schema for each DSPA and use a database role with access limited to that schema.
+                        maxLength: 63
                         type: string
                       username:
                         type: string

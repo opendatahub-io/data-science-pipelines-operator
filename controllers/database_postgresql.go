@@ -73,9 +73,9 @@ func (db *DBConnection) setupPostgreSQL(database *dspav1.Database) error {
 			switch key {
 			case "sslmode":
 				switch value {
-				case "verify-full", "require", "disable":
+				case "verify-full", "disable":
 				default:
-					return errors.New("spec.database.customExtraParams.sslmode must be verify-full, require, or disable for PostgreSQL")
+					return errors.New("spec.database.customExtraParams.sslmode must be verify-full or disable for PostgreSQL")
 				}
 			case "connect_timeout":
 				if _, err := strconv.ParseUint(value, 10, 31); err != nil {
@@ -209,6 +209,10 @@ func checkPostgreSQL(db DBConnection, password string, options map[string]string
 		FROM pg_catalog.pg_namespace WHERE nspname::text = $1`
 	var canUseSchema, canCreateInSchema bool
 	err = conn.QueryRow(ctx, query, db.Schema).Scan(&canUseSchema, &canCreateInSchema)
+	return postgreSQLSchemaCheckResult(db, canUseSchema, canCreateInSchema, err)
+}
+
+func postgreSQLSchemaCheckResult(db DBConnection, canUseSchema, canCreateInSchema bool, err error) error {
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return fmt.Errorf("PostgreSQL schema %q does not exist in database %q", db.Schema, db.DBName)
