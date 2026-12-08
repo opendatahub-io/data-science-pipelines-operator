@@ -9,11 +9,45 @@ on:
 jobs:
   functest:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: dspo-test
+          POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432/tcp
     steps:
       - uses: actions/checkout@v7
       - name: Setup Go
         uses: ./.github/actions/setup-go
+      - name: Enable TLS on test PostgreSQL
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=DSPO PostgreSQL test' \
+            -addext 'subjectAltName=IP:127.0.0.1' \
+            -keyout "$RUNNER_TEMP/dspo-postgres.key" -out "$RUNNER_TEMP/dspo-postgres.crt"
+          docker exec -i --user postgres "$POSTGRES_CONTAINER" sh -ec 'umask 077; cat > "$PGDATA/server.key"' < "$RUNNER_TEMP/dspo-postgres.key"
+          docker exec -i --user postgres "$POSTGRES_CONTAINER" sh -ec 'cat > "$PGDATA/server.crt"' < "$RUNNER_TEMP/dspo-postgres.crt"
+          docker exec --user postgres "$POSTGRES_CONTAINER" psql -v ON_ERROR_STOP=1 -c 'ALTER SYSTEM SET ssl = on'
+          docker exec --user postgres "$POSTGRES_CONTAINER" psql -v ON_ERROR_STOP=1 -c 'SELECT pg_reload_conf()'
+          for attempt in {1..10}; do
+            if [ "$(docker exec --user postgres "$POSTGRES_CONTAINER" psql -Atc 'SHOW ssl')" = on ]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo 'PostgreSQL did not enable TLS after reload' >&2
+          exit 1
       - name: Run Functional Tests
         env:
           SSL_CERT_FILE: ${{ github.workspace }}/controllers/testdata/tls/ca-bundle.crt
+          DSPO_TEST_POSTGRES_ADMIN_DSN: postgresql://postgres:dspo-test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+          DSPO_TEST_POSTGRES_CA_FILE: ${{ runner.temp }}/dspo-postgres.crt
         run: make functest
