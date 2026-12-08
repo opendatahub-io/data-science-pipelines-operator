@@ -23,14 +23,20 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	mfc "github.com/manifestival/controller-runtime-client"
 	mf "github.com/manifestival/manifestival"
 	dspav1 "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
+	"github.com/opendatahub-io/data-science-pipelines-operator/controllers/config"
 	util "github.com/opendatahub-io/data-science-pipelines-operator/controllers/testutil"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -139,4 +145,55 @@ func (s *ControllerSuite) TestPostgreSQLDeclarative() {
 			}
 		})
 	}
+}
+
+func (s *ControllerSuite) TestMySQLToPostgreSQLKeepsAPIServerDeployment() {
+	setup()
+	t := s.T()
+	const fixture = "testdata/postgresql/postgresql-defaults/"
+	viper.SetConfigFile(fixture + "config.yaml")
+	require.NoError(t, viper.ReadInConfig())
+	credentials := fixture + "deploy/00_credentials.yaml"
+	util.DeployResource(uc, credentials, t)
+	t.Cleanup(func() { util.DeleteResource(uc, credentials, t) })
+
+	manifest, err := os.ReadFile(fixture + "dspa.yaml")
+	require.NoError(t, err)
+	dspa := &dspav1.DataSciencePipelinesApplication{}
+	require.NoError(t, yaml.UnmarshalStrict(manifest, dspa))
+	dspa.Name = "mysql-to-postgresql"
+	dspa.Namespace = uc.Ns
+	dspa.Spec.Database.ExternalDB.Engine = dspav1.DatabaseEngineMySQL
+	dspa.Spec.Database.ExternalDB.Port = "3306"
+	require.NoError(t, k8sClient.Create(ctx, dspa))
+	t.Cleanup(func() { assert.NoError(t, k8sClient.Delete(ctx, dspa)) })
+
+	key := client.ObjectKeyFromObject(dspa)
+	deploymentKey := client.ObjectKey{Namespace: dspa.Namespace, Name: apiServerDefaultResourceNamePrefix + dspa.Name}
+	before := &appsv1.Deployment{}
+	require.Eventually(t, func() bool {
+		return k8sClient.Get(ctx, deploymentKey, before) == nil
+	}, 10*time.Second, 100*time.Millisecond)
+
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := k8sClient.Get(ctx, key, dspa); err != nil {
+			return err
+		}
+		dspa.Spec.Database.ExternalDB.Engine = dspav1.DatabaseEnginePostgreSQL
+		dspa.Spec.Database.ExternalDB.Port = "5432"
+		return k8sClient.Update(ctx, dspa)
+	}))
+	require.Eventually(t, func() bool {
+		if err := k8sClient.Get(ctx, key, dspa); err != nil {
+			return false
+		}
+		ready := meta.FindStatusCondition(dspa.Status.Conditions, config.APIServerReady)
+		return ready != nil && ready.Status == metav1.ConditionFalse &&
+			ready.Message == "PostgreSQL pipeline workloads require the DSP rebase and MLMD removal"
+	}, 10*time.Second, 100*time.Millisecond)
+
+	after := &appsv1.Deployment{}
+	require.NoError(t, k8sClient.Get(ctx, deploymentKey, after))
+	require.Equal(t, before.UID, after.UID)
+	require.Equal(t, before.Spec, after.Spec)
 }
