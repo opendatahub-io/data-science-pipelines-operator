@@ -1367,6 +1367,7 @@ func TestReconcileAPIServer_ConfigHashIdempotent(t *testing.T) {
 }
 
 func TestReconcileAPIServer_PostgreSQLCABundleRollout(t *testing.T) {
+	t.Setenv("SSL_CERT_FILE", "testdata/tls/dummy-ca-bundle.crt")
 	ctx, _, reconciler := CreateNewTestObjects()
 	dspa := testutil.CreateEmptyDSPA()
 	dspa.Spec.APIServer.Deploy = true
@@ -1407,6 +1408,10 @@ func TestReconcileAPIServer_PostgreSQLCABundleRollout(t *testing.T) {
 	bundle.Data["odh-ca-bundle.crt"] = "b-ca"
 	require.NoError(t, reconciler.Update(ctx, bundle))
 	assert.NotEqual(t, initial, reconcile("a-ca\nb-ca"))
+
+	bundle.Data[config.GlobalODHCaBundleConfigMapSystemBundleKey] = ""
+	require.NoError(t, reconciler.Update(ctx, bundle))
+	reconcile("b-ca\ndummycontent")
 }
 
 func TestAPIServerDeploymentTemplate_StartupProbe(t *testing.T) {

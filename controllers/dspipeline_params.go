@@ -1040,9 +1040,7 @@ func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePip
 			}
 		}
 
-		// Track whether the "ca-bundle.crt" configmap key from odh-trusted-ca bundle
-		// was found, this will be used to decide whether we need to account for this
-		// ourselves later or not.
+		// Track whether the platform bundle provides non-empty system CA data.
 		wellKnownCABundleAdded := false
 
 		// Check for cert bundle provided by the platform instead of by the DSPA user
@@ -1067,12 +1065,7 @@ func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePip
 					p.APICustomPemCerts = append(p.APICustomPemCerts, []byte(val))
 				}
 			}
-			// If odh-trusted-ca-bundle is created via network operator then this is always going to be present
-			// however if a user creates this, they may accidentally leave this out, so we need to account for this
-			_, ok := odhTrustedCABundleConfigMap.Data[config.GlobalODHCaBundleConfigMapSystemBundleKey]
-			if ok {
-				wellKnownCABundleAdded = true
-			}
+			wellKnownCABundleAdded = strings.TrimSpace(odhTrustedCABundleConfigMap.Data[config.GlobalODHCaBundleConfigMapSystemBundleKey]) != ""
 		}
 
 		// If user provided a CA bundle, include this in tls verification

@@ -280,6 +280,10 @@ To understand how these components interact with each other please refer to the 
 
 ## Deploying Optional Components
 
+### External PostgreSQL
+
+Kubernetes accepts an edit from `spec.database.externalDB.engine: mysql` to `postgresql`. When the prerequisite checks pass, the operator reports `APIServerReady=False` while PostgreSQL workloads are gated on the DSP rebase and MLMD removal. The existing API server Deployment stays in place, and healthy pods can continue serving against MySQL. The edit does not migrate data.
+
 ### MariaDB
 
 To deploy a standalone MariaDB metadata database (rather than providing your own database connection details), simply add a `mariaDB` item under the `spec.database` in your DSPA definition with an `deploy` key set to `true`.  All other fields are defaultable/optional, see [All Fields DSPA Example](config/samples/v2/dspa-all-fields/dspa_all_fields.yaml) for full details.  Note that this component is mutually exclusive with externally-provided databases (defined by `spec.database.externalDB`).

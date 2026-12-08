@@ -122,4 +122,11 @@ func TestPostgreSQLSchemaPrivileges(t *testing.T) {
 			require.EqualError(t, err, "PostgreSQL TLS negotiation or certificate verification failed")
 		})
 	})
+
+	t.Run("read-only session with both schema privileges", func(t *testing.T) {
+		_, err := admin.Exec(ctx, "ALTER ROLE "+role+" SET default_transaction_read_only = on")
+		require.NoError(t, err)
+		err = checkPostgreSQL(db, password, options, nil, 5*time.Second)
+		require.ErrorContains(t, err, "read-only")
+	})
 }
