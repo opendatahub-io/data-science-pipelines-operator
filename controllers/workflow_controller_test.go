@@ -291,7 +291,7 @@ func TestDeployWorkflowControllerWithReplicas(t *testing.T) {
 	assert.Equal(t, int32(2), *params.WorkflowController.Replicas)
 
 	// Run test reconciliation
-	workflowControllerEnabled, err := reconciler.ReconcileWorkflowController(dspa, params)
+	workflowControllerEnabled, err := reconciler.ReconcileWorkflowController(ctx, dspa, params)
 	assert.Nil(t, err)
 	assert.True(t, workflowControllerEnabled)
 
