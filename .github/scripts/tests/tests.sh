@@ -528,6 +528,16 @@ run_tests_dspa_custom_service_accounts() {
   echo "---------------------------------"
   echo "Run tests for DSPA with custom pipeline runner ServiceAccounts"
   echo "---------------------------------"
+  if [ "$SKIP_DEPLOY" = true ]; then
+    # With --skip-deploy the setup block never provisioned this fixture. Reuse
+    # it when a previous run left it in place; otherwise there is nothing to
+    # attach the suite to, so skip it.
+    if ! kubectl get namespace "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE" >/dev/null 2>&1 \
+       || ! kubectl get dspa test-dspa-custom-sa -n "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE" >/dev/null 2>&1; then
+      echo "Skipping custom ServiceAccounts suite: --skip-deploy set and fixture not found"
+      return 0
+    fi
+  fi
   create_dspa_custom_service_accounts_namespace
   # The custom default ServiceAccount and the extra allowlisted one are
   # user-managed: pre-create them with the same permissions the DSPO-managed
