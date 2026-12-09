@@ -27,6 +27,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -94,7 +95,7 @@ func ownedByThisDSPA(obj client.Object, dspa *dspav1.DataSciencePipelinesApplica
 
 func (r *DSPAReconciler) deleteMLMDResourceIfOwned(ctx context.Context, obj client.Object, nn types.NamespacedName, dspa *dspav1.DataSciencePipelinesApplication) error {
 	err := r.Get(ctx, nn, obj)
-	if apierrs.IsNotFound(err) {
+	if apierrs.IsNotFound(err) || meta.IsNoMatchError(err) {
 		return nil
 	}
 	if err != nil {
@@ -109,7 +110,7 @@ func (r *DSPAReconciler) deleteMLMDResourceIfOwned(ctx context.Context, obj clie
 
 func (r *DSPAReconciler) deleteMetadataEnvoyClusterRoleBinding(ctx context.Context, crb *rbacv1.ClusterRoleBinding, name string, dspa *dspav1.DataSciencePipelinesApplication) error {
 	err := r.Get(ctx, types.NamespacedName{Name: name}, crb)
-	if apierrs.IsNotFound(err) {
+	if apierrs.IsNotFound(err) || meta.IsNoMatchError(err) {
 		return nil
 	}
 	if err != nil {
