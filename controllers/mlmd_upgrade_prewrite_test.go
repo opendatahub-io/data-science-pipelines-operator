@@ -185,6 +185,149 @@ func TestMLMDBackupCheckpointRequiresAttemptBoundResult(t *testing.T) {
 	}, "backed-up"))
 }
 
+func TestMLMDDatabaseRollbackRetry(t *testing.T) {
+	for _, scenario := range []string{"success", "failed retry", "missing original", "deleting unrecorded retry", "missing retry"} {
+		t.Run(scenario, func(t *testing.T) {
+			r, dspa, legacy, status := mlmdPrewriteTestFixture(t)
+			ctx := t.Context()
+			status.Phase, status.MaintenanceActive = dspav1.MLMDUpgradeDraining, true
+			mlmdBeginPrewriteRestore(status)
+			status.Attempt.Prewrite.FenceStarted = true
+			legacy.Spec.Replicas = ptr.To(int32(0))
+			require.NoError(t, r.Update(ctx, legacy))
+			legacy.Status = appsv1.DeploymentStatus{ObservedGeneration: legacy.Generation}
+			require.NoError(t, r.Status().Update(ctx, legacy))
+			prepareMLMDWriterIsolation(t, r, dspa, status.Attempt, "qualified")
+			dspa.Status.MLMDUpgrade = status
+			require.NoError(t, r.Status().Update(ctx, dspa))
+
+			reconcile := func() (*dspav1.MLMDUpgradeStatus, error) {
+				t.Helper()
+				_, held, err := r.reconcileMLMDPrewrite(ctx, dspa)
+				require.True(t, held)
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dspa), dspa))
+				return dspa.Status.MLMDUpgrade, err
+			}
+			reconcileOK := func() *dspav1.MLMDUpgradeStatus {
+				t.Helper()
+				current, err := reconcile()
+				require.NoError(t, err)
+				return current
+			}
+			originalKey := client.ObjectKey{Namespace: "operator", Name: reconcileOK().Attempt.Prewrite.Job.Name}
+			reconcileOK()
+			original := &batchv1.Job{}
+			require.NoError(t, r.Get(ctx, originalKey, original))
+			original.UID = "original-rollback"
+			original.Annotations[mlmdRestoreRetryAnnotation] = "wrong-uid"
+			require.NoError(t, r.Update(ctx, original))
+			original.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+			require.NoError(t, r.Status().Update(ctx, original))
+			current := reconcileOK()
+			require.Equal(t, "DatabaseRecoveryRequired", current.Reason)
+			require.Equal(t, string(original.UID), current.Attempt.Prewrite.Job.UID)
+			require.Nil(t, current.Attempt.Prewrite.RestoreRetry)
+
+			original.Annotations[mlmdRestoreRetryAnnotation] = string(original.UID)
+			require.NoError(t, r.Update(ctx, original))
+			previousPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: "original-pod", Namespace: "operator",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(original, batchv1.SchemeGroupVersion.WithKind("Job"))},
+			}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+			require.NoError(t, r.Create(ctx, previousPod))
+			require.Nil(t, reconcileOK().Attempt.Prewrite.RestoreRetry)
+			previousPod.Status.Phase = corev1.PodFailed
+			require.NoError(t, r.Status().Update(ctx, previousPod))
+
+			current = reconcileOK()
+			retryRecord := current.Attempt.Prewrite.RestoreRetry
+			require.NotNil(t, retryRecord)
+			require.Equal(t, original.Name+"-retry", retryRecord.Name)
+			retryKey := client.ObjectKey{Namespace: original.Namespace, Name: retryRecord.Name}
+			retry := &batchv1.Job{}
+			require.True(t, apierrors.IsNotFound(r.Get(ctx, retryKey, retry)), "commit retry before creating a Job")
+			beforeRetry := dspa.DeepCopy()
+
+			if scenario == "missing original" {
+				require.NoError(t, r.Delete(ctx, original))
+				_, err := reconcile()
+				require.ErrorContains(t, err, "verify the failed rollback Job before retrying")
+				require.True(t, apierrors.IsNotFound(r.Get(ctx, retryKey, retry)))
+				return
+			}
+
+			writer := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: "replacement-writer", Namespace: dspa.Namespace, Labels: map[string]string{"app": "legacy-api"},
+			}}
+			require.NoError(t, r.Create(ctx, writer))
+			current = reconcileOK()
+			require.Equal(t, mlmdWriterIsolationUnverified, current.Reason)
+			require.Contains(t, current.Message, "the database state is unverified")
+			require.True(t, current.MaintenanceActive)
+			require.True(t, apierrors.IsNotFound(r.Get(ctx, retryKey, retry)))
+			require.NoError(t, r.Delete(ctx, writer))
+			reconcileOK()
+			require.NoError(t, r.Get(ctx, retryKey, retry))
+			require.Zero(t, *retry.Spec.BackoffLimit)
+			require.Nil(t, retry.Spec.TTLSecondsAfterFinished)
+			require.Equal(t, original.Spec.Template.Spec.Containers[0].Args, retry.Spec.Template.Spec.Containers[0].Args)
+			retry.UID = "retry-rollback"
+			require.NoError(t, r.Update(ctx, retry))
+			require.Contains(t, retry.Finalizers, mlmdMigrationJobFinalizer)
+			if scenario == "deleting unrecorded retry" {
+				require.NoError(t, r.Delete(ctx, retry))
+				current = reconcileOK()
+				require.Equal(t, "DatabaseRecoveryRequired", current.Reason)
+				require.Equal(t, string(retry.UID), current.Attempt.Prewrite.RestoreRetry.UID)
+				require.NoError(t, r.Get(ctx, retryKey, retry))
+				require.NotNil(t, retry.DeletionTimestamp)
+				retry.Finalizers = nil
+				require.NoError(t, r.Update(ctx, retry))
+				_, err := reconcile()
+				require.ErrorContains(t, err, "its outcome is unknown")
+				return
+			}
+			require.Equal(t, string(retry.UID), reconcileOK().Attempt.Prewrite.RestoreRetry.UID)
+			reconcileOK()
+			require.NoError(t, r.Get(ctx, retryKey, retry))
+			require.NotContains(t, retry.Finalizers, mlmdMigrationJobFinalizer)
+
+			switch scenario {
+			case "missing retry":
+				require.NoError(t, r.Delete(ctx, retry))
+				require.Empty(t, beforeRetry.Status.MLMDUpgrade.Attempt.Prewrite.RestoreRetry.UID)
+				_, held, err := r.reconcileMLMDPrewrite(ctx, beforeRetry)
+				require.True(t, held)
+				require.ErrorContains(t, err, "the DSPA changed before rollback retry creation")
+				require.True(t, apierrors.IsNotFound(r.Get(ctx, retryKey, retry)), "a stale checkpoint must not recreate the Job")
+				_, err = reconcile()
+				require.ErrorContains(t, err, "its outcome is unknown")
+				require.True(t, apierrors.IsNotFound(r.Get(ctx, retryKey, retry)))
+			case "failed retry":
+				retry.Annotations[mlmdRestoreRetryAnnotation] = string(retry.UID)
+				require.NoError(t, r.Update(ctx, retry))
+				retry.Status.Conditions = original.Status.Conditions
+				require.NoError(t, r.Status().Update(ctx, retry))
+				require.Equal(t, "DatabaseRecoveryRequired", reconcileOK().Reason)
+				require.Equal(t, string(retry.UID), reconcileOK().Attempt.Prewrite.RestoreRetry.UID)
+				jobs := &batchv1.JobList{}
+				require.NoError(t, r.List(ctx, jobs))
+				require.Len(t, jobs.Items, 2)
+			case "success":
+				finishMLMDTestJob(t, r, retry, `{"version":1,"status":"restored","attemptID":"attempt","databaseIdentity":"database"}`)
+				current = reconcileOK()
+				require.Equal(t, mlmdResumeLegacyAPI, current.Attempt.Step)
+				require.False(t, current.Attempt.Prewrite.FenceStarted)
+				require.True(t, current.MaintenanceActive)
+				require.NoError(t, r.Get(ctx, originalKey, original))
+				reconcileOK()
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(legacy), legacy))
+				require.Equal(t, int32(1), *legacy.Spec.Replicas)
+			}
+		})
+	}
+}
+
 func TestMLMDDatabaseRollbackAfterSourceDeploymentDrift(t *testing.T) {
 	for _, tc := range []struct {
 		name              string

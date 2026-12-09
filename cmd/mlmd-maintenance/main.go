@@ -219,7 +219,7 @@ func openMaintenance(ctx context.Context, opts options, action string) (*mainten
 	}
 	if settings.ServerUUID == "" || settings.MLMDServerUUID == "" || settings.RetentionSeconds > 31536000 ||
 		time.Duration(settings.RetentionSeconds)*time.Second <= opts.minimumRetention {
-		return nil, nil, errors.New("profile must pin both MySQL servers and retain artifacts past the pre-write deadline")
+		return nil, nil, errors.New("profile must pin both database instances and retain artifacts past the pre-write deadline")
 	}
 	var store objectStore
 	if action != "verify-database" {
@@ -252,7 +252,7 @@ func openMaintenance(ctx context.Context, opts options, action string) (*mainten
 		conn.Close()
 		database.Close()
 	}
-	if err := verifyMySQL(ctx, conn, cfg, settings.ServerUUID, opts.DatabaseIdentity, opts.LegacyWriter); err != nil {
+	if err := verifyDatabase(ctx, conn, cfg, settings.ServerUUID, opts.DatabaseIdentity, opts.LegacyWriter); err != nil {
 		closeOperation()
 		return nil, nil, err
 	}
@@ -296,21 +296,50 @@ type queryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func verifyMySQL(ctx context.Context, db queryer, cfg *mysql.Config, server, identity, legacyWriter string) error {
-	var actualServer, version, actualDB, account string
-	if err := db.QueryRowContext(ctx, "SELECT @@server_uuid, VERSION(), DATABASE(), CURRENT_USER()").
-		Scan(&actualServer, &version, &actualDB, &account); err != nil {
-		return fmt.Errorf("verify MySQL database identity: %w", err)
-	}
-	user, _, _ := strings.Cut(account, "@")
-	if actualServer != server || actualDB != cfg.DBName || user != cfg.User || user == legacyWriter ||
-		(!strings.HasPrefix(version, "8.0.") && !strings.HasPrefix(version, "8.4.")) {
-		return errors.New("MySQL server, database, or maintenance account does not match the protected profile")
+const mariaDBIdentityPrefix = "mariadb:"
+
+func verifyDatabase(ctx context.Context, db queryer, cfg *mysql.Config, server, identity, legacyWriter string) error {
+	if expected, mariaDB := strings.CutPrefix(server, mariaDBIdentityPrefix); mariaDB {
+		if !validDigest(expected) {
+			return errors.New("invalid MariaDB instance identity in protected profile")
+		}
+		var actual, version, actualDB, account string
+		var pageSize int
+		err := db.QueryRowContext(ctx, "SELECT (SELECT instance_id FROM dspo_mlmd_identity.instances WHERE BINARY schema_name=BINARY DATABASE()), VERSION(), DATABASE(), CURRENT_USER(), @@innodb_page_size").
+			Scan(&actual, &version, &actualDB, &account, &pageSize)
+		if err != nil {
+			return fmt.Errorf("verify MariaDB database identity: %w", err)
+		}
+		user, _, _ := strings.Cut(account, "@")
+		if actual != expected || actualDB != cfg.DBName || user != cfg.User || user == legacyWriter ||
+			!qualifiedMariaDBVersion(version) || pageSize < 16<<10 {
+			return errors.New("MariaDB instance, schema, account, version, or page size does not match the protected profile")
+		}
+	} else {
+		var actualServer, version, actualDB, account string
+		if err := db.QueryRowContext(ctx, "SELECT @@server_uuid, VERSION(), DATABASE(), CURRENT_USER()").
+			Scan(&actualServer, &version, &actualDB, &account); err != nil {
+			return fmt.Errorf("verify MySQL database identity: %w", err)
+		}
+		user, _, _ := strings.Cut(account, "@")
+		if actualServer != server || actualDB != cfg.DBName || user != cfg.User || user == legacyWriter ||
+			(!strings.HasPrefix(version, "8.0.") && !strings.HasPrefix(version, "8.4.")) {
+			return errors.New("MySQL server, database, or maintenance account does not match the protected profile")
+		}
 	}
 	if identity != "" && digest([]byte(cfg.Addr+"/"+cfg.DBName)) != identity {
 		return errors.New("MySQL endpoint and schema do not match the recorded DSPA database")
 	}
 	return nil
+}
+
+func qualifiedMariaDBVersion(version string) bool {
+	version = strings.TrimPrefix(version, "5.5.5-")
+	return strings.HasPrefix(version, "10.11.") && strings.Contains(strings.ToLower(version), "mariadb")
+}
+
+func (m *maintenance) usesMariaDB() bool {
+	return strings.HasPrefix(m.config.ServerUUID, mariaDBIdentityPrefix)
 }
 
 func trustRoots(extraCA string) (*x509.CertPool, error) {

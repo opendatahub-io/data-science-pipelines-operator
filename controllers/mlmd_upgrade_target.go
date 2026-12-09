@@ -136,6 +136,13 @@ func (r *DSPAReconciler) mlmdRuntimeDatabase(ctx context.Context, dspa *dspav1.D
 		attempt.DatabaseIdentity == "" || attempt.DatabaseIdentity != mlmdDatabaseIdentity(dspa) {
 		return nil, fmt.Errorf("the authorized target database identity changed")
 	}
+	matches, err := r.mlmdManagedDatabaseBindingMatches(ctx, dspa, attempt)
+	if err != nil || !matches {
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("the authorized managed database binding changed")
+	}
 	namespace := os.Getenv("DSPO_NAMESPACE")
 	profile := &corev1.ConfigMap{}
 	if err := r.liveReader().Get(ctx, client.ObjectKey{Namespace: namespace, Name: "mlmd-cutover-" + string(dspa.UID)}, profile); err != nil {
@@ -145,18 +152,24 @@ func (r *DSPAReconciler) mlmdRuntimeDatabase(ctx context.Context, dspa *dspav1.D
 		!ptr.Deref(profile.Immutable, false) || profile.DeletionTimestamp != nil {
 		return nil, fmt.Errorf("the approved target database binding changed")
 	}
+	secretName, secretUID := profile.Data["runtimeSecret"], attempt.Postwrite.RuntimeSecretUID
+	if rotation := attempt.Postwrite.RuntimeCredential; status.Phase == dspav1.MLMDUpgradeComplete && rotation != nil {
+		secretName, secretUID = rotation.SecretName, rotation.SecretUID
+	}
 	secret := &corev1.Secret{}
-	if err := r.liveReader().Get(ctx, client.ObjectKey{Namespace: dspa.Namespace, Name: profile.Data["runtimeSecret"]}, secret); err != nil {
+	if err := r.liveReader().Get(ctx, client.ObjectKey{Namespace: dspa.Namespace, Name: secretName}, secret); err != nil {
 		return nil, fmt.Errorf("read the target runtime credential: %w", err)
 	}
-	if string(secret.UID) != attempt.Postwrite.RuntimeSecretUID || !ptr.Deref(secret.Immutable, false) ||
+	if secretUID == "" || string(secret.UID) != secretUID || !ptr.Deref(secret.Immutable, false) ||
 		secret.DeletionTimestamp != nil || len(secret.Data[profile.Data["runtimePasswordKey"]]) == 0 {
 		return nil, fmt.Errorf("the approved target runtime credential changed")
 	}
-	db := dspa.Spec.Database.ExternalDB.DeepCopy()
-	db.Username = profile.Data["runtimeUsername"]
-	db.PasswordSecret = &dspav1.SecretKeyValue{Name: secret.Name, Key: profile.Data["runtimePasswordKey"]}
-	return db, nil
+	endpoint := mlmdDatabaseEndpoint(dspa)
+	return &dspav1.ExternalDB{
+		Host: endpoint.Host, Port: endpoint.Port, DBName: endpoint.DBName,
+		Username:       profile.Data["runtimeUsername"],
+		PasswordSecret: &dspav1.SecretKeyValue{Name: secret.Name, Key: profile.Data["runtimePasswordKey"]},
+	}, nil
 }
 
 func (r *DSPAReconciler) mlmdTargetParams(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, attempt *dspav1.MLMDUpgradeAttempt, inputs *mlmdPostwriteInputs) (*DSPAParams, error) {
@@ -247,11 +260,6 @@ func (r *DSPAReconciler) stageMLMDAPI(ctx context.Context, dspa *dspav1.DataScie
 		return volume.Name == "sample-config" || volume.Name == "sample-pipeline"
 	})
 	db := params.DBConnection
-	deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes, corev1.Volume{
-		Name: "cutover-db", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
-			SecretName: db.CredentialsSecret.Name, Items: []corev1.KeyToPath{{Key: db.CredentialsSecret.Key, Path: "password"}},
-		}},
-	})
 	ca := "/target-db/optional-ca.crt"
 	mounts := []corev1.VolumeMount{{Name: "cutover-db", MountPath: "/target-db", ReadOnly: true}}
 	if params.CustomCABundle != nil {
@@ -901,7 +909,7 @@ func (r *DSPAReconciler) stageMLMDTargetScheduler(ctx context.Context, dspa *dsp
 	owner.SetGroupVersionKind(dspav1.GroupVersion.WithKind("DataSciencePipelinesApplication"))
 	params.ScheduledWorkflow.Image = inputs.profile.config.Data["schedulerImage"]
 	params.ScheduledWorkflowReplicas = ptr.To(int32(0))
-	return r.Apply(owner, params, "scheduled-workflow/deployment.yaml.tmpl")
+	return r.Apply(owner, params, scheduledWorkflowDeploymentTemplate)
 }
 
 func (r *DSPAReconciler) cleanMLMDValidation(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, attempt *dspav1.MLMDUpgradeAttempt, inputs *mlmdPostwriteInputs) error {

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -220,9 +221,17 @@ func (r *DSPAReconciler) ApplyAll(owner mf.Owner, params *DSPAParams, templates 
 }
 
 func (r *DSPAReconciler) Apply(owner mf.Owner, params *DSPAParams, template string, fns ...mf.Transformer) error {
+	tmplManifest, err := r.renderOwnedManifest(owner, params, template, fns...)
+	if err != nil {
+		return err
+	}
+	return tmplManifest.Apply()
+}
+
+func (r *DSPAReconciler) renderOwnedManifest(owner mf.Owner, params *DSPAParams, template string, fns ...mf.Transformer) (mf.Manifest, error) {
 	tmplManifest, err := config.Manifest(r.Client, r.TemplatesPath+template, params)
 	if err != nil {
-		return fmt.Errorf("error loading template (%s) yaml: %w", template, err)
+		return mf.Manifest{}, fmt.Errorf("error loading template (%s) yaml: %w", template, err)
 	}
 
 	// Apply the owner injection transformation
@@ -233,17 +242,10 @@ func (r *DSPAReconciler) Apply(owner mf.Owner, params *DSPAParams, template stri
 		util.AddDeploymentPodLabelTransformer(config.DSPVersionk8sLabel, params.DSPVersion),
 	)
 	if err != nil {
-		return err
+		return mf.Manifest{}, err
 	}
 
-	// Apply dsp-version labels to all manifests
-	tmplManifest, err = tmplManifest.Transform(fns...)
-	if err != nil {
-		return err
-	}
-
-	// Apply the manifest
-	return tmplManifest.Apply()
+	return tmplManifest.Transform(fns...)
 }
 
 func (r *DSPAReconciler) ApplyWithoutOwner(params *DSPAParams, template string, fns ...mf.Transformer) error {
@@ -410,7 +412,20 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	params := &DSPAParams{
 		WebhookAnnotations: r.WebhookAnnotations,
 	}
+	var runtimeRotation ctrl.Result
+	var retryMLMDRetention bool
 	if supported {
+		if err := r.reconcileCompletedMLMDMigrationRetention(ctx, dspa); err != nil {
+			log.Error(err, "Could not apply retention to the completed MLMD migration Job")
+			retryMLMDRetention = true
+		}
+		rotation, rotationErr := r.reconcileMLMDRuntimeRotation(ctx, dspa)
+		if rotationErr != nil {
+			log.Error(rotationErr, "Runtime credential rotation has not been activated")
+		} else if rotation.Requeue {
+			return rotation, nil
+		}
+		runtimeRotation = rotation
 		params.MLMDRuntimeDB, err = r.mlmdRuntimeDatabase(ctx, dspa)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -625,6 +640,12 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 
 	if managedPipelinesRequeue {
 		return ctrl.Result{RequeueAfter: requeueTime}, nil
+	}
+	if runtimeRotation.RequeueAfter > 0 {
+		return runtimeRotation, nil
+	}
+	if retryMLMDRetention {
+		return ctrl.Result{RequeueAfter: mlmdHeldRequeue}, nil
 	}
 	if resyncRBAC {
 		return ctrl.Result{RequeueAfter: mlmdRBACResync}, nil
@@ -1121,6 +1142,13 @@ func (r *DSPAReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				secret := o.(*corev1.Secret)
 				log := r.Log.WithValues("namespace", secret.Namespace)
 
+				if secret.Namespace == os.Getenv("DSPO_NAMESPACE") && strings.HasPrefix(secret.Name, mlmdRuntimeRequestPrefix) {
+					name, namespace := secret.Annotations[mlmdDSPAName], secret.Annotations[mlmdDSPANamespace]
+					if name != "" && namespace != "" {
+						return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: name, Namespace: namespace}}}
+					}
+					return nil
+				}
 				if secret.Annotations["openshift.io/owning-component"] != "service-ca" {
 					return nil
 				}

@@ -26,6 +26,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -55,6 +56,8 @@ const (
 	mlmdRestorePrewrite           = "RestoringPrewrite"
 	mlmdResumeLegacyAPI           = "RestoringLegacyAPI"
 	mlmdWriterIsolationUnverified = "WriterIsolationUnverified"
+	mlmdRestoreFenceAction        = "restore-fence"
+	mlmdRestoreRetryAnnotation    = "datasciencepipelinesapplications.opendatahub.io/retry-mlmd-rollback"
 )
 
 type mlmdCutoverProfile struct {
@@ -94,6 +97,14 @@ func (r *DSPAReconciler) readMLMDCutoverProfile(ctx context.Context, dspa *dspav
 	}
 	if !ptr.Deref(secret.Immutable, false) || secret.UID == "" {
 		return nil, nil
+	}
+	if attempt.ManagedDatabaseBinding != "" {
+		var database struct {
+			ServerUUID string `json:"serverUUID"`
+		}
+		if json.Unmarshal(secret.Data["profile.json"], &database) != nil || !strings.HasPrefix(database.ServerUUID, "mariadb:") {
+			return nil, nil
+		}
 	}
 	return &mlmdCutoverProfile{config: profile, secret: secret, budget: time.Duration(budget) * time.Second}, nil
 }
@@ -238,6 +249,9 @@ func (r *DSPAReconciler) reconcileMLMDPrewrite(ctx context.Context, dspa *dspav1
 	if attempt.DSPAUID != string(dspa.UID) || attempt.Drain == nil || attempt.SourceAPI == nil || attempt.Scheduler == nil {
 		return outcome, true, fmt.Errorf("MLMD pre-write status has no verified source")
 	}
+	if attempt.Postwrite != nil {
+		return outcome, true, fmt.Errorf("cannot run MLMD pre-write recovery after write authorization")
+	}
 	if status.Phase != dspav1.MLMDUpgradeDraining {
 		return outcome, true, fmt.Errorf("cannot run pre-write recovery from MLMD phase %q", status.Phase)
 	}
@@ -276,6 +290,9 @@ func (r *DSPAReconciler) reconcileMLMDPrewrite(ctx context.Context, dspa *dspav1
 }
 
 func (r *DSPAReconciler) mlmdPrewriteBoundary(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, attempt *dspav1.MLMDUpgradeAttempt) (bool, error) {
+	if matches, err := r.mlmdManagedDatabaseBindingMatches(ctx, dspa, attempt); err != nil || !matches {
+		return false, err
+	}
 	stage, err := r.mlmdRBACStage(ctx, dspa)
 	if err != nil || stage != "enforce" {
 		return false, err
@@ -495,7 +512,7 @@ func mlmdHoldLegacyAPIRecovery(status *dspav1.MLMDUpgradeStatus) {
 func (r *DSPAReconciler) restoreMLMDDatabase(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, status *dspav1.MLMDUpgradeStatus) error {
 	attempt := status.Attempt
 	checkpoint := attempt.Prewrite
-	if checkpoint.Job != nil && checkpoint.Job.Name != mlmdPrewriteJobName(attempt, "restore-fence") {
+	if checkpoint.Job != nil && checkpoint.Job.Name != mlmdPrewriteJobName(attempt, mlmdRestoreFenceAction) {
 		finished, err := r.mlmdPrewriteJobQuiescent(ctx, attempt)
 		if err != nil || !finished {
 			return err
@@ -518,23 +535,29 @@ func (r *DSPAReconciler) restoreMLMDDatabase(ctx context.Context, dspa *dspav1.D
 		status.Message = "The pinned maintenance profile, credentials, and writer snapshot are required to restore MySQL."
 		return nil
 	}
-	result, err := r.reconcileMLMDPrewriteJob(ctx, dspa, attempt, profile, "restore-fence")
+	result, err := r.reconcileMLMDPrewriteJob(ctx, dspa, attempt, profile, mlmdRestoreFenceAction)
 	if err != nil {
 		return err
 	}
 	if result == nil {
 		status.Reason = mlmdRestorePrewrite
 		status.Message = "Waiting for the pre-write database rollback Job."
+		if checkpoint.RestoreRetry != nil {
+			status.Message = "Waiting for the administrator-approved pre-write database rollback retry."
+		}
 		return nil
 	}
 	if result.Status == mlmdWriterIsolationUnverified {
 		status.Reason = mlmdWriterIsolationUnverified
-		status.Message = "The writer fence remains in place because DSPO could not verify isolation of the legacy writer."
+		status.Message = "Database rollback is blocked because DSPO could not verify legacy writer isolation. Maintenance remains active and the database state is unverified."
 		return nil
 	}
 	if !mlmdPrewriteResultMatches(attempt, result, "restored") {
 		status.Reason = "DatabaseRecoveryRequired"
 		status.Message = "The database rollback Job did not verify restoration. Maintenance remains active."
+		if checkpoint.RestoreRetry != nil {
+			status.Message = "The rollback retry did not verify restoration. Maintenance remains active for administrator recovery."
+		}
 		return nil
 	}
 	checkpoint.FenceStarted = false
@@ -625,22 +648,34 @@ func configureMLMDMaintenanceJob(job *batchv1.Job, dspa *dspav1.DataSciencePipel
 func (r *DSPAReconciler) reconcileMLMDPrewriteJob(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, attempt *dspav1.MLMDUpgradeAttempt, profile *mlmdCutoverProfile, action string) (*mlmdDrainCheckResult, error) {
 	checkpoint := attempt.Prewrite
 	jobName := mlmdPrewriteJobName(attempt, action)
+	retrying := action == mlmdRestoreFenceAction && checkpoint.RestoreRetry != nil
 	if checkpoint.Job == nil {
+		if retrying {
+			return nil, fmt.Errorf("the original MLMD rollback Job is missing from the retry checkpoint")
+		}
 		checkpoint.Job = &dspav1.MLMDUpgradeJob{Name: jobName}
 		return nil, nil
 	}
-	if checkpoint.Job.Name != jobName {
+	record := checkpoint.Job
+	if retrying {
+		record = checkpoint.RestoreRetry
+		jobName += "-retry"
+	}
+	if record.Name != jobName {
 		return nil, fmt.Errorf("MLMD pre-write Job does not match its committed step")
 	}
 	namespace := profile.secret.Namespace
 	checkAttempt := attempt.DeepCopy()
-	checkAttempt.Job = checkpoint.Job
+	checkAttempt.Job = record
 	job := mlmdPreflightJob(namespace, dspa, checkAttempt, &mlmdPreflightProfile{
 		targetImage: profile.config.Data["image"], secret: profile.secret.Name, classify: true,
 	})
 	job.Labels[config.MLMDCheckLabel] = action
 	job.Spec.TTLSecondsAfterFinished = nil
 	job.Spec.ActiveDeadlineSeconds = ptr.To(int64(profile.budget / time.Second))
+	if retrying {
+		job.Finalizers = []string{mlmdMigrationJobFinalizer}
+	}
 	pod := &job.Spec.Template.Spec
 	container := &pod.Containers[0]
 	if action == "verify-fence" {
@@ -676,10 +711,23 @@ func (r *DSPAReconciler) reconcileMLMDPrewriteJob(ctx context.Context, dspa *dsp
 	live := &batchv1.Job{}
 	err := r.liveReader().Get(ctx, client.ObjectKeyFromObject(job), live)
 	if apierrors.IsNotFound(err) {
-		if checkpoint.Job.UID != "" {
+		if record.UID != "" {
 			return nil, fmt.Errorf("the recorded pre-write Job disappeared; its outcome is unknown")
 		}
-		if action == "restore-fence" {
+		if retrying {
+			failed := &batchv1.Job{}
+			if err := r.liveReader().Get(ctx, client.ObjectKey{Namespace: namespace, Name: checkpoint.Job.Name}, failed); err != nil {
+				return nil, fmt.Errorf("verify the failed rollback Job before retrying: %w", err)
+			}
+			stopped, err := r.mlmdFailedRestoreJobStopped(ctx, failed, checkpoint.Job)
+			if err != nil {
+				return nil, err
+			}
+			if !stopped {
+				return &mlmdDrainCheckResult{Status: "unverified"}, nil
+			}
+		}
+		if action == mlmdRestoreFenceAction {
 			isolated, err := r.mlmdWriterIsolatedForRollback(ctx, dspa, attempt)
 			if err != nil {
 				r.Log.Error(err, "Cannot verify legacy database writer isolation", "dspa", client.ObjectKeyFromObject(dspa))
@@ -688,24 +736,100 @@ func (r *DSPAReconciler) reconcileMLMDPrewriteJob(ctx context.Context, dspa *dsp
 				return &mlmdDrainCheckResult{Status: mlmdWriterIsolationUnverified}, nil
 			}
 		}
+		if retrying {
+			// A missing Job is safe to create only from the current retry checkpoint.
+			current := &dspav1.DataSciencePipelinesApplication{}
+			if err := r.liveReader().Get(ctx, client.ObjectKeyFromObject(dspa), current); err != nil {
+				return nil, fmt.Errorf("verify the live DSPA before creating the rollback retry: %w", err)
+			}
+			if current.UID != dspa.UID || current.ResourceVersion != dspa.ResourceVersion {
+				return nil, fmt.Errorf("the DSPA changed before rollback retry creation")
+			}
+		}
 		return nil, r.ensureMLMDPreflightJob(ctx, job)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if !matchesMLMDPreflightJob(live, job) || (checkpoint.Job.UID != "" && checkpoint.Job.UID != string(live.UID)) {
+	if !matchesMLMDPreflightJob(live, job) || (record.UID != "" && record.UID != string(live.UID)) {
 		return nil, fmt.Errorf("the recorded pre-write Job could not be verified")
 	}
-	checkpoint.Job.UID = string(live.UID)
+	recordedUID := record.UID
+	if retrying {
+		protected := slices.Contains(live.Finalizers, mlmdMigrationJobFinalizer)
+		if recordedUID == "" && protected {
+			// Record even a terminating Job so its subsequent absence holds recovery.
+			record.UID = string(live.UID)
+		}
+		if live.DeletionTimestamp != nil || (recordedUID == "" && !protected) ||
+			ptr.Deref(live.Spec.BackoffLimit, -1) != *job.Spec.BackoffLimit {
+			return &mlmdDrainCheckResult{Status: "unverified"}, nil
+		}
+		if recordedUID == "" {
+			// Keep the Job protected until deletion can be distinguished from non-creation.
+			return nil, nil
+		}
+		if protected {
+			base := live.DeepCopy()
+			live.Finalizers = slices.DeleteFunc(live.Finalizers, func(value string) bool { return value == mlmdMigrationJobFinalizer })
+			if err := r.Patch(ctx, live, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+				return nil, err
+			}
+		}
+	}
+	record.UID = string(live.UID)
 	if !mlmdJobFinished(live) {
 		return nil, nil
 	}
 	if !slices.ContainsFunc(live.Status.Conditions, func(condition batchv1.JobCondition) bool {
 		return condition.Status == corev1.ConditionTrue && condition.Type == batchv1.JobComplete
 	}) {
+		if action == mlmdRestoreFenceAction && !retrying && recordedUID != "" &&
+			live.Annotations[mlmdRestoreRetryAnnotation] == recordedUID {
+			stopped, err := r.mlmdFailedRestoreJobStopped(ctx, live, record)
+			if err != nil {
+				return nil, err
+			}
+			if stopped {
+				checkpoint.RestoreRetry = &dspav1.MLMDUpgradeJob{Name: jobName + "-retry"}
+				return nil, nil
+			}
+		}
 		return &mlmdDrainCheckResult{Status: "unverified"}, nil
 	}
 	return r.readMLMDDrainCheckResult(ctx, live)
+}
+
+func (r *DSPAReconciler) mlmdFailedRestoreJobStopped(ctx context.Context, job *batchv1.Job, record *dspav1.MLMDUpgradeJob) (bool, error) {
+	if record.UID == "" || string(job.UID) != record.UID || job.DeletionTimestamp != nil || job.Status.Active != 0 {
+		return false, nil
+	}
+	failed := false
+	for _, condition := range job.Status.Conditions {
+		if condition.Status != corev1.ConditionTrue {
+			continue
+		}
+		if condition.Type == batchv1.JobComplete {
+			return false, nil
+		}
+		failed = failed || condition.Type == batchv1.JobFailed
+	}
+	if !failed {
+		return false, nil
+	}
+	pods := &corev1.PodList{}
+	if err := r.liveReader().List(ctx, pods, client.InNamespace(job.Namespace)); err != nil {
+		return false, err
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		owner := metav1.GetControllerOf(pod)
+		if owner != nil && owner.Kind == "Job" && owner.UID == job.UID &&
+			pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (r *DSPAReconciler) mlmdPrewriteJobQuiescent(ctx context.Context, attempt *dspav1.MLMDUpgradeAttempt) (bool, error) {

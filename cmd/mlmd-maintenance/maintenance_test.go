@@ -27,14 +27,23 @@ import (
 )
 
 func TestMaintenanceMySQLBackupRestore(t *testing.T) {
-	dsn := os.Getenv("MLMD_TEST_MYSQL_DSN")
+	testMaintenanceBackupRestore(t, "MLMD_TEST_MYSQL_DSN", "MLMD_TEST_MYSQL_CA", false)
+}
+
+func TestMaintenanceMariaDBBackupRestore(t *testing.T) {
+	testMaintenanceBackupRestore(t, "MLMD_TEST_MARIADB_DSN", "MLMD_TEST_MARIADB_CA", true)
+}
+
+func testMaintenanceBackupRestore(t *testing.T, dsnVariable, caVariable string, mariaDB bool) {
+	t.Helper()
+	dsn := os.Getenv(dsnVariable)
 	if dsn == "" {
-		t.Skip("set MLMD_TEST_MYSQL_DSN and MLMD_TEST_MYSQL_CA for a disposable loopback MySQL 8 server")
+		t.Skipf("set %s and %s for a disposable loopback server", dsnVariable, caVariable)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	directory := t.TempDir()
-	ca, err := os.ReadFile(os.Getenv("MLMD_TEST_MYSQL_CA"))
+	ca, err := os.ReadFile(os.Getenv(caVariable))
 	require.NoError(t, err)
 	writeFixture(t, directory, "mysql-ca.crt", ca)
 	cfg, err := mysql.ParseDSN(dsn)
@@ -66,10 +75,18 @@ func TestMaintenanceMySQLBackupRestore(t *testing.T) {
 	execFixture(t, admin, "GRANT SELECT ON "+quotedIdentifier(metadata)+".* TO "+quotedLiteral(reader)+"@'%'")
 	execFixture(t, admin, "GRANT SELECT, SHOW VIEW ON "+quotedIdentifier(schema)+".* TO "+quotedLiteral(backupUser)+"@'%'")
 	execFixture(t, admin, "GRANT SELECT ON "+quotedIdentifier(schema)+".* TO "+quotedLiteral(verifier)+"@'%'")
-	execFixture(t, admin, "GRANT PROCESS, CREATE USER, CONNECTION_ADMIN, SHOW_ROUTINE ON *.* TO "+quotedLiteral(fenceUser)+"@'%'")
+	maintenancePrivileges := "PROCESS, CREATE USER, CONNECTION_ADMIN, SHOW_ROUTINE"
+	if mariaDB {
+		maintenancePrivileges = "PROCESS, CREATE USER, CONNECTION ADMIN"
+	}
+	execFixture(t, admin, "GRANT "+maintenancePrivileges+" ON *.* TO "+quotedLiteral(fenceUser)+"@'%'")
 	execFixture(t, admin, "GRANT SELECT, CREATE VIEW, SHOW VIEW, DROP, TRIGGER, EVENT ON "+quotedIdentifier(schema)+".* TO "+quotedLiteral(fenceUser)+"@'%'")
 	execFixture(t, admin, "GRANT SELECT ON mysql.user TO "+quotedLiteral(fenceUser)+"@'%'")
-	execFixture(t, admin, "GRANT SELECT ON performance_schema.processlist TO "+quotedLiteral(fenceUser)+"@'%'")
+	if mariaDB {
+		execFixture(t, admin, "GRANT SELECT ON mysql.* TO "+quotedLiteral(fenceUser)+"@'%'")
+	} else {
+		execFixture(t, admin, "GRANT SELECT ON performance_schema.processlist TO "+quotedLiteral(fenceUser)+"@'%'")
+	}
 	execFixture(t, admin, "CREATE TABLE "+quotedIdentifier(schema)+".run_details (id INT PRIMARY KEY, state VARCHAR(32)) ENGINE=InnoDB")
 	execFixture(t, admin, "CREATE TABLE "+quotedIdentifier(schema)+".tasks (id INT PRIMARY KEY, run_id INT) ENGINE=InnoDB")
 	execFixture(t, admin, "CREATE TABLE "+quotedIdentifier(metadata)+".`Type` (id INT PRIMARY KEY) ENGINE=InnoDB")
@@ -77,13 +94,29 @@ func TestMaintenanceMySQLBackupRestore(t *testing.T) {
 	execFixture(t, admin, "INSERT INTO "+quotedIdentifier(schema)+".tasks VALUES (1, 1)")
 	execFixture(t, admin, "INSERT INTO "+quotedIdentifier(metadata)+".`Type` VALUES (1)")
 
-	var server, version string
-	require.NoError(t, admin.QueryRowContext(ctx, "SELECT @@server_uuid, VERSION()").Scan(&server, &version))
+	var server, metadataServer, version string
+	if mariaDB {
+		require.NoError(t, admin.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version))
+		require.True(t, qualifiedMariaDBVersion(version))
+		execFixture(t, admin, "CREATE DATABASE IF NOT EXISTS dspo_mlmd_identity")
+		execFixture(t, admin, "CREATE TABLE IF NOT EXISTS dspo_mlmd_identity.instances (schema_name VARCHAR(64) PRIMARY KEY, instance_id CHAR(64) NOT NULL)")
+		for _, db := range []string{schema, metadata} {
+			execFixture(t, admin, "INSERT INTO dspo_mlmd_identity.instances VALUES ("+quotedLiteral(db)+", "+quotedLiteral(digest([]byte(db)))+")")
+			defer execFixture(t, admin, "DELETE FROM dspo_mlmd_identity.instances WHERE schema_name="+quotedLiteral(db))
+		}
+		for _, user := range []string{reader, backupUser, fenceUser, verifier} {
+			execFixture(t, admin, "GRANT SELECT ON dspo_mlmd_identity.instances TO "+quotedLiteral(user)+"@'%'")
+		}
+		server, metadataServer = mariaDBIdentityPrefix+digest([]byte(schema)), mariaDBIdentityPrefix+digest([]byte(metadata))
+	} else {
+		require.NoError(t, admin.QueryRowContext(ctx, "SELECT @@server_uuid, VERSION()").Scan(&server, &version))
+		metadataServer = server
+	}
 	t.Logf("MySQL %s", version)
-	if want := os.Getenv("MLMD_TEST_MYSQL_VERSION_PREFIX"); want != "" {
+	if want := os.Getenv("MLMD_TEST_MYSQL_VERSION_PREFIX"); want != "" && !mariaDB {
 		require.True(t, strings.HasPrefix(version, want), "test must use the requested MySQL series")
 	}
-	dbCriteria := configuration{ServerUUID: server, MLMDServerUUID: server, RetentionSeconds: 3600}
+	dbCriteria := configuration{ServerUUID: server, MLMDServerUUID: metadataServer, RetentionSeconds: 3600}
 	for key, account := range map[string]struct{ user, database string }{
 		"mysql-fence-dsn": {fenceUser, schema}, "mysql-backup-dsn": {backupUser, schema},
 		"mlmd-reader-dsn": {reader, metadata}, "writer-dsn": {writer, schema}, "mysql-dsn": {verifier, schema},
@@ -156,7 +189,7 @@ func TestMaintenanceMySQLBackupRestore(t *testing.T) {
 			return result{}, err
 		}
 		defer conn.Close()
-		if err := verifyMySQL(ctx, conn, scope, server, opts.DatabaseIdentity, writer); err != nil {
+		if err := verifyDatabase(ctx, conn, scope, server, opts.DatabaseIdentity, writer); err != nil {
 			return result{}, err
 		}
 		op := &maintenance{options: opts, config: dbCriteria, database: conn, mysql: scope, store: store}
@@ -251,11 +284,15 @@ func TestMaintenanceMySQLBackupRestore(t *testing.T) {
 	// Restore precisely the version the executor produced into a clean schema.
 	adminScope := cfg.Clone()
 	adminScope.DBName = restored
-	restoreOperation := &maintenance{options: opts, mysql: adminScope}
+	restoreOperation := &maintenance{options: opts, config: dbCriteria, mysql: adminScope}
 	clientFile, err := restoreOperation.dumpCredentials()
 	require.NoError(t, err)
 	defer os.Remove(clientFile)
-	restore := exec.CommandContext(ctx, "mysql", "--defaults-file="+clientFile, restored)
+	restoreClient := "mysql"
+	if mariaDB {
+		restoreClient = "mariadb"
+	}
+	restore := exec.CommandContext(ctx, restoreClient, "--defaults-file="+clientFile, restored)
 	restore.Stdin = bytes.NewReader(backup)
 	output, err := restore.CombinedOutput()
 	require.NoError(t, err, "%s", output)
@@ -269,12 +306,23 @@ func TestMaintenanceMySQLBackupRestore(t *testing.T) {
 	report, err = execute("restore-fence")
 	require.NoError(t, err)
 	require.Equal(t, "restored", report.Status)
+	_, err = execute("fence")
+	require.NoError(t, err)
+	// Leave the database as an interrupted restore would after dropping the
+	// fence view but before restoring the writer account locks.
+	execFixture(t, admin, "DROP VIEW "+quotedIdentifier(schema)+"."+fenceView)
+	require.Error(t, legacy.PingContext(ctx), "the original writer account is still locked")
+	report, err = execute("restore-fence")
+	require.NoError(t, err)
+	require.Equal(t, "restored", report.Status)
 	require.NoError(t, legacy.PingContext(ctx))
-	var locked string
-	require.NoError(t, admin.QueryRowContext(ctx, "SELECT account_locked FROM mysql.user WHERE User=? AND Host='%'", writer).Scan(&locked))
-	require.Equal(t, "N", locked, "unlock the host account that was unlocked before fencing")
-	require.NoError(t, admin.QueryRowContext(ctx, "SELECT account_locked FROM mysql.user WHERE User=? AND Host='192.0.2.1'", writer).Scan(&locked))
-	require.Equal(t, "Y", locked, "keep an originally locked host account locked")
+	table, accountLocked := restoreOperation.writerAccountCatalog()
+	var locked bool
+	query := "SELECT (" + accountLocked + ") FROM " + table + " WHERE User=? AND Host=?"
+	require.NoError(t, admin.QueryRowContext(ctx, query, writer, "%").Scan(&locked))
+	require.False(t, locked, "unlock the host account that was unlocked before fencing")
+	require.NoError(t, admin.QueryRowContext(ctx, query, writer, "192.0.2.1").Scan(&locked))
+	require.True(t, locked, "keep an originally locked host account locked")
 	_, err = execute("restore-fence")
 	require.NoError(t, err, "repeat restoration safely")
 }

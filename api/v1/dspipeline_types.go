@@ -682,23 +682,45 @@ type MLMDUpgradeAttempt struct {
 	Drain            *MLMDDrainCheckpoint     `json:"drain,omitempty"`
 	Prewrite         *MLMDPrewriteCheckpoint  `json:"prewrite,omitempty"`
 	Postwrite        *MLMDPostwriteCheckpoint `json:"postwrite,omitempty"`
+
+	// ManagedDatabaseBinding records the verified Service, Deployment, PVC and image.
+	ManagedDatabaseBinding string `json:"managedDatabaseBinding,omitempty"`
+	ManagedDatabaseImage   string `json:"managedDatabaseImage,omitempty"`
+
 	// FreshCandidate mirrors the status field for compatibility with older controllers.
 	FreshCandidate bool `json:"freshCandidate,omitempty"`
 }
 
 // MLMDPostwriteCheckpoint is the durable authorization to write to the fenced database.
 type MLMDPostwriteCheckpoint struct {
-	AuthorizedAt       metav1.Time     `json:"authorizedAt"`
-	Generation         int64           `json:"generation"`
-	Migration          MLMDUpgradeJob  `json:"migration"`
-	MigrationSecretUID string          `json:"migrationSecretUID"`
-	RuntimeSecretUID   string          `json:"runtimeSecretUID"`
-	CandidateUID       string          `json:"candidateUID,omitempty"`
-	CandidatePodUID    string          `json:"candidatePodUID,omitempty"`
-	SmokeJobUID        string          `json:"smokeJobUID,omitempty"`
-	Check              *MLMDUpgradeJob `json:"check,omitempty"`
+	AuthorizedAt       metav1.Time         `json:"authorizedAt"`
+	Generation         int64               `json:"generation"`
+	Migration          MLMDUpgradeJob      `json:"migration"`
+	MigrationSecretUID string              `json:"migrationSecretUID"`
+	RuntimeSecretUID   string              `json:"runtimeSecretUID"`
+	CandidateUID       string              `json:"candidateUID,omitempty"`
+	CandidatePodUID    string              `json:"candidatePodUID,omitempty"`
+	SmokeJobUID        string              `json:"smokeJobUID,omitempty"`
+	Check              *MLMDUpgradeJob     `json:"check,omitempty"`
+	ApprovedInputs     *MLMDApprovedInputs `json:"approvedInputs,omitempty"`
 	// ReopenDeadline bounds public Route verification, including Job creation and result observation.
 	ReopenDeadline *metav1.Time `json:"reopenDeadline,omitempty"`
+	// RuntimeCredential is the current replacement credential after cutover.
+	// RuntimeSecretUID continues to identify the originally authorized Secret.
+	RuntimeCredential *MLMDRuntimeCredential `json:"runtimeCredential,omitempty"`
+}
+
+type MLMDRuntimeCredential struct {
+	SecretName string `json:"secretName"`
+	SecretUID  string `json:"secretUID"`
+}
+
+// MLMDApprovedInputs identifies the DSPA spec and preparation data approved for migration writes.
+type MLMDApprovedInputs struct {
+	Version               int    `json:"version"`
+	DSPASpecDigest        string `json:"dspaSpecDigest"`
+	PreparationUID        string `json:"preparationUID"`
+	PreparationDataDigest string `json:"preparationDataDigest"`
 }
 
 // MLMDPrewriteCheckpoint binds the legacy shutdown and reversible database work
@@ -715,6 +737,9 @@ type MLMDPrewriteCheckpoint struct {
 	Backup        *MLMDMaintenanceArtifact `json:"backup,omitempty"`
 	FenceStarted  bool                     `json:"fenceStarted,omitempty"`
 	HoldOnRestore bool                     `json:"holdOnRestore,omitempty"`
+
+	// RestoreRetry records the one administrator-approved retry alongside the failed Job.
+	RestoreRetry *MLMDUpgradeJob `json:"restoreRetry,omitempty"`
 }
 
 type MLMDMaintenanceArtifact struct {

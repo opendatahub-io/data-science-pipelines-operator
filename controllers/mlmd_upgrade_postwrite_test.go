@@ -9,6 +9,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -21,9 +22,11 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -66,15 +69,18 @@ func TestMLMDWriteAuthorizationUsesLatestDSPA(t *testing.T) {
 	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(dspa).WithObjects(dspa).Build()
 	r := &DSPAReconciler{Client: kube}
 	inputs := &mlmdPostwriteInputs{
-		migration: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{UID: "migrate"}},
-		runtime:   &corev1.Secret{ObjectMeta: metav1.ObjectMeta{UID: "runtime"}},
+		preparation: &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{UID: "preparation"}},
+		migration:   &corev1.Secret{ObjectMeta: metav1.ObjectMeta{UID: "migrate"}},
+		runtime:     &corev1.Secret{ObjectMeta: metav1.ObjectMeta{UID: "runtime"}},
 	}
 	live := dspa.DeepCopy()
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(dspa), live))
-	authorized := mlmdAuthorizeWrites(live, now, inputs)
+	authorized, err := mlmdAuthorizeWrites(live, now, inputs)
+	require.NoError(t, err)
 	require.NotNil(t, authorized)
 	require.Equal(t, dspav1.MLMDUpgradeMigrating, authorized.Phase)
 	require.Equal(t, "mlmd-migrate-attempt", authorized.Attempt.Postwrite.Migration.Name)
+	require.Equal(t, "preparation", authorized.Attempt.Postwrite.ApprovedInputs.PreparationUID)
 	require.Nil(t, live.Status.MLMDUpgrade.Attempt.Postwrite)
 
 	deferred := live.DeepCopy()
@@ -82,11 +88,151 @@ func TestMLMDWriteAuthorizationUsesLatestDSPA(t *testing.T) {
 	require.NoError(t, kube.Update(ctx, deferred))
 	require.True(t, apierrors.IsConflict(r.commitMLMDStatus(ctx, live, authorized)))
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(dspa), deferred))
-	require.Nil(t, mlmdAuthorizeWrites(deferred, now, inputs))
+	next, err := mlmdAuthorizeWrites(deferred, now, inputs)
+	require.NoError(t, err)
+	require.Nil(t, next)
 	require.Nil(t, deferred.Status.MLMDUpgrade.Attempt.Postwrite)
-	require.Nil(t, mlmdAuthorizeWrites(live, now.Add(2*time.Minute), inputs))
+	next, err = mlmdAuthorizeWrites(live, now.Add(2*time.Minute), inputs)
+	require.NoError(t, err)
+	require.Nil(t, next)
 	live.Generation++
-	require.Nil(t, mlmdAuthorizeWrites(live, now, inputs))
+	next, err = mlmdAuthorizeWrites(live, now, inputs)
+	require.NoError(t, err)
+	require.Nil(t, next)
+}
+
+func TestMLMDApprovedInputsAllowExactReversionAndPreparationMetadataEdits(t *testing.T) {
+	dspa := mlmdPostwriteDSPA(time.Now())
+	prepared := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{UID: "preparation", ResourceVersion: "1"},
+		Data:       map[string]string{"targetImage": "approved"},
+		BinaryData: map[string][]byte{"extra": {1}},
+	}
+	approved, err := mlmdSnapshotApprovedInputs(dspa, prepared)
+	require.NoError(t, err)
+	checkpoint := &dspav1.MLMDPostwriteCheckpoint{Generation: dspa.Generation, ApprovedInputs: approved}
+
+	original := dspa.Spec.Database.ExternalDB.Username
+	dspa.Spec.Database.ExternalDB.Username = "changed"
+	dspa.Generation++
+	match, err := mlmdApprovedDSPASpecMatches(dspa, checkpoint)
+	require.NoError(t, err)
+	require.False(t, match)
+	dspa.Spec.Database.ExternalDB.Username = original
+	dspa.Generation++
+	match, err = mlmdApprovedDSPASpecMatches(dspa, checkpoint)
+	require.NoError(t, err)
+	require.True(t, match)
+
+	prepared.Annotations = map[string]string{"note": "metadata only"}
+	prepared.ResourceVersion = "2"
+	match, err = mlmdApprovedPreparationMatches(prepared, "1", checkpoint)
+	require.NoError(t, err)
+	require.True(t, match)
+	for _, change := range []func(*corev1.ConfigMap){
+		func(copy *corev1.ConfigMap) { copy.UID = "replacement" },
+		func(copy *corev1.ConfigMap) { copy.DeletionTimestamp = ptr.To(metav1.Now()) },
+		func(copy *corev1.ConfigMap) { copy.Data["unused"] = "changed" },
+		func(copy *corev1.ConfigMap) { copy.BinaryData["extra"] = []byte{2} },
+	} {
+		copy := prepared.DeepCopy()
+		change(copy)
+		match, err = mlmdApprovedPreparationMatches(copy, "1", checkpoint)
+		require.NoError(t, err)
+		require.False(t, match)
+	}
+}
+
+func TestMLMDBackfillsApprovedInputsOnlyFromOriginalRevisions(t *testing.T) {
+	for _, drift := range []string{"none", "DSPA generation", "preparation resource version"} {
+		t.Run(drift, func(t *testing.T) {
+			r, dspa, prepared := mlmdLegacyApprovedInputsFixture(t)
+			ctx := t.Context()
+			key := client.ObjectKeyFromObject(dspa)
+			stale := dspa.DeepCopy()
+			if drift == "DSPA generation" {
+				dspa.Generation++
+			}
+			dspa.Annotations = map[string]string{"note": "concurrent DSPA update"}
+			require.NoError(t, r.Update(ctx, dspa))
+			if drift == "preparation resource version" {
+				prepared.Annotations = map[string]string{"note": "no original baseline available"}
+				require.NoError(t, r.Update(ctx, prepared))
+			}
+			if drift == "none" {
+				_, _, err := r.reconcileMLMDPostwrite(ctx, stale)
+				require.True(t, apierrors.IsConflict(err), "%v", err)
+				require.NoError(t, r.Get(ctx, key, dspa))
+				require.Nil(t, dspa.Status.MLMDUpgrade.Attempt.Postwrite.ApprovedInputs)
+			}
+			_, held, err := r.reconcileMLMDPostwrite(ctx, dspa)
+			require.NoError(t, err)
+			require.True(t, held)
+			require.NoError(t, r.Get(ctx, key, dspa))
+			status := dspa.Status.MLMDUpgrade
+			require.Equal(t, mlmdMigrating, status.Attempt.Step)
+			if drift == "none" {
+				require.NotNil(t, status.Attempt.Postwrite.ApprovedInputs)
+				require.Equal(t, string(prepared.UID), status.Attempt.Postwrite.ApprovedInputs.PreparationUID)
+			} else {
+				require.Nil(t, status.Attempt.Postwrite.ApprovedInputs)
+				require.Equal(t, "CutoverRecoveryRequired", status.Reason)
+			}
+			jobs := &batchv1.JobList{}
+			require.NoError(t, r.List(ctx, jobs))
+			require.Empty(t, jobs.Items)
+		})
+	}
+}
+
+func mlmdLegacyApprovedInputsFixture(t *testing.T) (*DSPAReconciler, *dspav1.DataSciencePipelinesApplication, *corev1.ConfigMap) {
+	t.Helper()
+	t.Setenv("DSPO_NAMESPACE", "operator")
+	ctx := t.Context()
+	r := NewFakeController()
+	dspa := mlmdPostwriteDSPA(time.Now())
+	status := dspa.Status.MLMDUpgrade
+	attempt := status.Attempt
+	secret := func(namespace, name string, data map[string][]byte) *corev1.Secret {
+		object := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}, Immutable: ptr.To(true), Data: data}
+		object.UID = types.UID("uid-" + object.Name)
+		require.NoError(t, r.Create(ctx, object))
+		return object
+	}
+	dsn := func(user string) []byte { return []byte(user + ":password@tcp(mysql.example:3306)/pipelines?tls=true") }
+	fence := secret("operator", "fence", map[string][]byte{"profile.json": []byte(`{"serverUUID":"server"}`), "mysql-fence-dsn": dsn("fence"), "mysql-backup-dsn": dsn("backup")})
+	read := secret("operator", "reader", map[string][]byte{"mysql-dsn": dsn("reader")})
+	migrate := secret("operator", "migration", map[string][]byte{"mysql-dsn": dsn("migration"), "runtime-dsn": dsn("native")})
+	runtime := secret(dspa.Namespace, "native", map[string][]byte{"password": []byte("password")})
+	probe := secret("operator", "probe", map[string][]byte{"token": {1}, "denied-token": {2}, "fixture.json": {3}, "ca.crt": {4}})
+	data := map[string]string{}
+	setMLMDTestTargetImages(dspa, attempt, data)
+	prepared := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "mlmd-upgrade-" + string(dspa.UID), Namespace: "operator", UID: "preparation-uid"},
+		Data: map[string]string{"targetImage": attempt.TargetImage, "preflightSecret": read.Name, "mlmdAddress": "mlmd.example:8080", "availableBytes": "1000", "mlmdDatabaseBytes": "500"}}
+	require.NoError(t, r.Create(ctx, prepared))
+	policy := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: dspa.Namespace, Name: "candidate", UID: "policy-uid"},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": mlmdCandidateName(attempt)}},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
+			Ingress:     []networkingv1.NetworkPolicyIngressRule{{From: []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}}}},
+		}}
+	require.NoError(t, r.Create(ctx, policy))
+	data["image"], data["prewriteSeconds"], data["restoreQualification"] = attempt.TargetImage, "600", "qualified"
+	data["mlmdDatabaseIdentity"], data["legacyWriter"], data["mlmdReader"] = strings.Repeat("a", 64), "legacy", "metadata"
+	data["secret"], data["sourceMode"], data["preparationResourceVersion"] = fence.Name, "single-user", prepared.ResourceVersion
+	data["candidateNetworkPolicy"], data["candidateNetworkPolicyUID"] = policy.Name, string(policy.UID)
+	data["migrationSecret"], data["migrationSecretUID"] = migrate.Name, string(migrate.UID)
+	data["runtimeSecret"], data["runtimeSecretUID"], data["runtimeUsername"], data["runtimePasswordKey"] = runtime.Name, string(runtime.UID), "native", "password"
+	data["probeSecret"], data["probeSecretUID"] = probe.Name, string(probe.UID)
+	profile := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "mlmd-cutover-" + string(dspa.UID), Namespace: "operator", UID: "profile-uid"}, Immutable: ptr.To(true), Data: data}
+	require.NoError(t, r.Create(ctx, profile))
+	attempt.Prewrite.SecretUID, attempt.Prewrite.ReadSecretUID = string(fence.UID), string(read.UID)
+	attempt.Step, status.Phase = mlmdMigrating, dspav1.MLMDUpgradeMigrating
+	attempt.Postwrite = &dspav1.MLMDPostwriteCheckpoint{
+		AuthorizedAt: metav1.Now(), Generation: dspa.Generation, MigrationSecretUID: string(migrate.UID), RuntimeSecretUID: string(runtime.UID),
+	}
+	require.NoError(t, r.Create(ctx, dspa))
+	return r, dspa, prepared
 }
 
 func TestMLMDWriteAuthorizationRestoresLegacyWhenManagedRuntimeIsDisabled(t *testing.T) {
@@ -331,6 +477,28 @@ func TestMLMDReopenDeadlineSurvivesRestartAndClosesWithoutValidationInputs(t *te
 	require.True(t, current.MaintenanceActive)
 	require.Equal(t, mlmdReopenVerificationExpired, current.Reason)
 	require.NotNil(t, current.Attempt.Postwrite)
+}
+
+func TestMLMDRevertedSpecDoesNotResumeExpiredReopening(t *testing.T) {
+	r, dspa, prepared := mlmdLegacyApprovedInputsFixture(t)
+	ctx := t.Context()
+	status := dspa.Status.MLMDUpgrade
+	checkpoint := status.Attempt.Postwrite
+	approved, err := mlmdSnapshotApprovedInputs(dspa, prepared)
+	require.NoError(t, err)
+	checkpoint.ApprovedInputs = approved
+	checkpoint.ReopenDeadline = ptr.To(metav1.NewTime(time.Now().Add(-time.Minute)))
+	status.Attempt.Step, status.Phase = mlmdVerifyReopened, dspav1.MLMDUpgradeReopening
+	require.NoError(t, r.Status().Update(ctx, dspa))
+	dspa.Generation += 2 // An edit and exact reversion restored the approved spec.
+	require.NoError(t, r.Update(ctx, dspa))
+
+	_, held, err := r.reconcileMLMDPostwrite(ctx, dspa)
+	require.NoError(t, err)
+	require.True(t, held)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dspa), dspa))
+	require.Equal(t, mlmdCloseFailedReopen, dspa.Status.MLMDUpgrade.Attempt.Step)
+	require.Equal(t, mlmdReopenVerificationExpired, dspa.Status.MLMDUpgrade.Reason)
 }
 
 func TestMLMDReopenDeadlineBoundsVerificationAndRetriesCloseCheckpoint(t *testing.T) {
@@ -584,7 +752,12 @@ func TestMLMDCompletedRuntimeDatabaseNeverUsesLegacyBinding(t *testing.T) {
 		Immutable: ptr.To(true), Data: map[string]string{"runtimeUsername": "native", "runtimeSecret": "native-db", "runtimePasswordKey": "password"}}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: dspa.Namespace, Name: "native-db", UID: "native-secret"},
 		Immutable: ptr.To(true), Data: map[string][]byte{"password": []byte("native-password")}}
-	dspa.Status.MLMDUpgrade = mlmdAuthorizeWrites(dspa, now, &mlmdPostwriteInputs{migration: &corev1.Secret{}, runtime: secret})
+	authorized, err := mlmdAuthorizeWrites(dspa, now, &mlmdPostwriteInputs{
+		preparation: &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{UID: "preparation"}}, migration: &corev1.Secret{}, runtime: secret,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, authorized)
+	dspa.Status.MLMDUpgrade = authorized
 	dspa.Status.MLMDUpgrade.Phase = dspav1.MLMDUpgradeComplete
 	dspa.Generation++
 	r := &DSPAReconciler{Client: fake.NewClientBuilder().WithObjects(profile, secret).Build()}
@@ -597,4 +770,215 @@ func TestMLMDCompletedRuntimeDatabaseNeverUsesLegacyBinding(t *testing.T) {
 	binding, err = r.mlmdRuntimeDatabase(ctx, dspa)
 	require.Error(t, err)
 	require.Nil(t, binding)
+}
+
+func TestMLMDMigrationRetentionRequiresCompletedCutoverAndVerifiedReceipt(t *testing.T) {
+	t.Setenv("DSPO_NAMESPACE", "operator")
+	for _, scenario := range []string{"complete", "already released", "still validating", "failed Job", "replaced Job", "missing result", "mismatched receipt"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			r := NewFakeController()
+			dspa := mlmdPostwriteDSPA(time.Now())
+			status := dspa.Status.MLMDUpgrade
+			status.Phase = dspav1.MLMDUpgradeComplete
+			attempt := status.Attempt
+			attempt.Step = string(dspav1.MLMDUpgradeComplete)
+			attempt.Postwrite = &dspav1.MLMDPostwriteCheckpoint{
+				Migration: dspav1.MLMDUpgradeJob{Name: mlmdPrewriteJobName(attempt, "migrate"), UID: "migration-uid"},
+			}
+			job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "operator", Name: attempt.Postwrite.Migration.Name, UID: "migration-uid",
+				Labels:      map[string]string{config.MLMDCheckLabel: "migrate", mlmdDSPAUIDLabel: string(dspa.UID)},
+				Annotations: map[string]string{mlmdDSPAName: dspa.Name, mlmdDSPANamespace: dspa.Namespace},
+				Finalizers:  []string{mlmdMigrationJobFinalizer},
+			}}
+			if scenario == "already released" {
+				job.Finalizers = nil
+			}
+			if scenario == "still validating" {
+				status.Phase, attempt.Step = dspav1.MLMDUpgradeValidating, mlmdStageCandidate
+			}
+			if scenario == "replaced Job" {
+				job.UID = "replacement-uid"
+			}
+			jobKey := client.ObjectKeyFromObject(job)
+			receiptKey := client.ObjectKey{Namespace: job.Namespace, Name: mlmdPrewriteJobName(attempt, "migration-result")}
+			receipt := &corev1.ConfigMap{}
+			require.NoError(t, r.Create(ctx, job))
+			switch scenario {
+			case "failed Job":
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+				require.NoError(t, r.Status().Update(ctx, job))
+			case "missing result":
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+				require.NoError(t, r.Status().Update(ctx, job))
+			default:
+				finishMLMDTestJob(t, r, job, `{"version":1,"status":"complete"}`)
+			}
+			if scenario == "mismatched receipt" {
+				require.NoError(t, r.Create(ctx, &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Namespace: receiptKey.Namespace, Name: receiptKey.Name},
+					Immutable:  ptr.To(true), Data: map[string]string{"jobUID": "different-job"},
+				}))
+			}
+
+			if scenario == "complete" {
+				failPatch := true
+				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+					Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if _, ok := obj.(*batchv1.Job); ok && failPatch {
+							failPatch = false
+							require.NoError(t, cl.Get(ctx, receiptKey, receipt), "retain evidence before enabling expiry")
+							return errors.New("temporary Job patch failure")
+						}
+						return cl.Patch(ctx, obj, patch, opts...)
+					},
+				})
+				require.ErrorContains(t, r.reconcileCompletedMLMDMigrationRetention(ctx, dspa), "temporary Job patch failure")
+				require.NoError(t, r.Get(ctx, jobKey, job))
+				require.Nil(t, job.Spec.TTLSecondsAfterFinished)
+				require.Contains(t, job.Finalizers, mlmdMigrationJobFinalizer)
+			}
+
+			err := r.reconcileCompletedMLMDMigrationRetention(ctx, dspa)
+			require.NoError(t, r.Get(ctx, jobKey, job))
+			switch scenario {
+			case "complete", "already released":
+				require.NoError(t, err)
+				require.Equal(t, ptr.To(mlmdCompletedMigrationTTL), job.Spec.TTLSecondsAfterFinished)
+				require.NotContains(t, job.Finalizers, mlmdMigrationJobFinalizer)
+				require.NoError(t, r.Get(ctx, receiptKey, receipt))
+				require.True(t, *receipt.Immutable)
+				require.Empty(t, receipt.OwnerReferences)
+				require.Equal(t, "migration-uid", receipt.Data["jobUID"])
+				require.Equal(t, attempt.DatabaseIdentity, receipt.Data["databaseIdentity"])
+				require.NoError(t, r.reconcileCompletedMLMDMigrationRetention(ctx, dspa))
+				require.NoError(t, r.Delete(ctx, job))
+				require.NoError(t, r.reconcileCompletedMLMDMigrationRetention(ctx, dspa))
+				require.NoError(t, r.Get(ctx, receiptKey, receipt))
+			case "still validating":
+				require.NoError(t, err)
+				require.Nil(t, job.Spec.TTLSecondsAfterFinished)
+				require.True(t, apierrors.IsNotFound(r.Get(ctx, receiptKey, receipt)))
+			default:
+				require.Error(t, err)
+				require.Nil(t, job.Spec.TTLSecondsAfterFinished)
+				require.Contains(t, job.Finalizers, mlmdMigrationJobFinalizer)
+			}
+		})
+	}
+}
+
+func TestMLMDRuntimeCredentialRotation(t *testing.T) {
+	t.Setenv("DSPO_NAMESPACE", "operator")
+	for _, scenario := range []string{"verified", "failed", "wrong database", "same Secret name", "replaced Secret", "expired result", "before completion"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			dspa := mlmdPostwriteDSPA(time.Now())
+			status := dspa.Status.MLMDUpgrade
+			status.Phase = dspav1.MLMDUpgradeComplete
+			status.Attempt.Step = string(dspav1.MLMDUpgradeComplete)
+			status.Attempt.Prewrite.SecretUID = "maintenance-uid"
+			status.Attempt.Postwrite = &dspav1.MLMDPostwriteCheckpoint{RuntimeSecretUID: "native-uid"}
+			profile := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "mlmd-cutover-dspa-uid", Namespace: "operator", UID: "profile-uid"},
+				Immutable:  ptr.To(true), Data: map[string]string{
+					"inputFingerprint": status.Attempt.InputFingerprint, "restoreQualification": "qualified", "secret": "maintenance",
+					"prewriteSeconds": "600", "legacyWriter": "legacy", "mlmdReader": "reader", "mlmdDatabaseIdentity": strings.Repeat("d", 64),
+					"image":           "quay.io/example/maintenance@sha256:" + strings.Repeat("e", 64),
+					"runtimeUsername": "native", "runtimeSecret": "native-db", "runtimePasswordKey": "password",
+				},
+			}
+			maintenance := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "maintenance", Namespace: "operator", UID: "maintenance-uid"},
+				Immutable: ptr.To(true), Data: map[string][]byte{"profile.json": []byte(`{"serverUUID":"original-server"}`)}}
+			active := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "native-db", Namespace: dspa.Namespace, UID: "native-uid"},
+				Immutable: ptr.To(true), Data: map[string][]byte{"password": []byte("old-password")}}
+			replacement := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "replacement-db", Namespace: dspa.Namespace, UID: "replacement-uid"},
+				Immutable: ptr.To(true), Data: map[string][]byte{"password": []byte("replacement-password")}}
+			request := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: mlmdRuntimeRequestPrefix + string(dspa.UID), Namespace: "operator", UID: "request-uid"},
+				Immutable:  ptr.To(true), Data: map[string][]byte{
+					"secretName": []byte(replacement.Name), "secretUID": []byte(replacement.UID),
+					"mysql-dsn": []byte("native:replacement-password@tcp(mysql.example:3306)/pipelines?tls=true"),
+				},
+			}
+			if scenario == "wrong database" {
+				request.Data["mysql-dsn"] = []byte("native:replacement-password@tcp(other.example:3306)/pipelines?tls=true")
+			}
+			if scenario == "same Secret name" {
+				request.Data["secretName"] = []byte(active.Name)
+			}
+			if scenario == "before completion" {
+				status.Phase = dspav1.MLMDUpgradeReopening
+			}
+			r := NewFakeController()
+			for _, obj := range []client.Object{dspa, profile, maintenance, active, request, replacement} {
+				require.NoError(t, r.Create(ctx, obj))
+			}
+			assertBinding := func(name string) {
+				t.Helper()
+				binding, err := r.mlmdRuntimeDatabase(ctx, dspa)
+				require.NoError(t, err)
+				require.Equal(t, name, binding.PasswordSecret.Name)
+				require.Equal(t, "native", binding.Username)
+			}
+			assertBinding(active.Name)
+			result, err := r.reconcileMLMDRuntimeRotation(ctx, dspa)
+			jobs := &batchv1.JobList{}
+			require.NoError(t, r.List(ctx, jobs))
+			switch scenario {
+			case "wrong database", "same Secret name", "before completion":
+				switch scenario {
+				case "wrong database":
+					require.ErrorContains(t, err, "approved runtime account and database")
+				case "same Secret name":
+					require.ErrorContains(t, err, "different name")
+				default:
+					require.NoError(t, err)
+				}
+				require.Empty(t, jobs.Items)
+				return
+			}
+			require.NoError(t, err)
+			require.Positive(t, result.RequeueAfter)
+			require.Len(t, jobs.Items, 1)
+			job := &jobs.Items[0]
+			require.Equal(t, "operator", job.Namespace)
+			require.Contains(t, job.Spec.Template.Spec.Containers[0].Args, "verify-database")
+			require.Equal(t, "mysql-dsn", job.Spec.Template.Spec.Volumes[0].Projected.Sources[1].Secret.Items[0].Key)
+			job.UID = "verification-job"
+			require.NoError(t, r.Update(ctx, job))
+			assertBinding(active.Name)
+			if scenario == "failed" {
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+			} else {
+				finishMLMDTestJob(t, r, job, fmt.Sprintf(`{"version":1,"status":"database-verified","attemptID":"attempt","databaseIdentity":%q}`, status.Attempt.DatabaseIdentity))
+				completed := metav1.Now()
+				if scenario == "expired result" {
+					completed = metav1.NewTime(time.Now().Add(-time.Hour))
+				}
+				job.Status.CompletionTime = &completed
+			}
+			require.NoError(t, r.Status().Update(ctx, job))
+			if scenario == "replaced Secret" {
+				require.NoError(t, r.Delete(ctx, replacement))
+				replacement.ResourceVersion, replacement.UID = "", "other-uid"
+				require.NoError(t, r.Create(ctx, replacement))
+			}
+			result, err = r.reconcileMLMDRuntimeRotation(ctx, dspa)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dspa), dspa))
+			if scenario != "verified" {
+				require.Error(t, err)
+				require.Nil(t, dspa.Status.MLMDUpgrade.Attempt.Postwrite.RuntimeCredential)
+				assertBinding(active.Name)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, result.Requeue)
+			require.Equal(t, string(active.UID), dspa.Status.MLMDUpgrade.Attempt.Postwrite.RuntimeSecretUID)
+			require.NoError(t, r.Delete(ctx, request))
+			require.NoError(t, r.Delete(ctx, active))
+			assertBinding(replacement.Name)
+		})
+	}
 }

@@ -59,11 +59,12 @@ const (
 )
 
 type mlmdPreflightProfile struct {
-	targetImage, address, secret string
-	availableBytes, sourceBytes  uint64
-	fingerprint                  string
-	classify, customCA, headers  bool
-	scheduler                    *dspav1.MLMDUpgradeDeployment
+	managedDatabaseBinding, managedDatabaseImage  string
+	targetImage, address, secret                  string
+	availableBytes, sourceBytes, legacyTasksBytes uint64
+	fingerprint                                   string
+	classify, customCA, headers                   bool
+	scheduler                                     *dspav1.MLMDUpgradeDeployment
 }
 
 func mlmdTargetImageMatchesRelease(image string) bool {
@@ -131,10 +132,27 @@ func (r *DSPAReconciler) getMLMDPreparation(ctx context.Context, namespace strin
 
 func (r *DSPAReconciler) readMLMDProfile(ctx context.Context, namespace string, dspa *dspav1.DataSciencePipelinesApplication, api *appsv1.Deployment, classify bool) (result *mlmdPreflightProfile, blockedReason string, err error) {
 	profile, err := r.getMLMDPreparation(ctx, namespace, dspa)
-	if err != nil || profile == nil || mlmdDatabaseIdentity(dspa) == "" {
+	if err != nil || mlmdDatabaseIdentity(dspa) == "" {
 		return nil, "", err
 	}
-	d := profile.Data
+	var d map[string]string
+	if profile != nil {
+		d = profile.Data
+	}
+	var databaseBinding string
+	if mlmdManagedDatabase(dspa) {
+		var reason string
+		databaseBinding, reason, err = r.mlmdManagedDatabaseBinding(ctx, dspa, d["managedDatabaseImage"])
+		if err != nil || reason != "" {
+			if profile == nil && reason == mlmdManagedDatabaseUnverified {
+				reason = ""
+			}
+			return nil, reason, err
+		}
+	}
+	if profile == nil {
+		return nil, "", nil
+	}
 	spec := &mlmdPreflightProfile{targetImage: d["targetImage"], address: d["mlmdAddress"], secret: d["preflightSecret"], classify: classify}
 	if _, err := name.NewDigest(spec.targetImage, name.StrictValidation); err != nil {
 		return nil, "", nil
@@ -145,14 +163,23 @@ func (r *DSPAReconciler) readMLMDProfile(ctx context.Context, namespace string, 
 	if len(validation.IsDNS1123Subdomain(spec.secret)) != 0 {
 		return nil, "", nil
 	}
-	db := dspa.Spec.Database.ExternalDB
+	db := mlmdDatabaseEndpoint(dspa)
 	var sourceIdentity string
 	if api != nil {
 		sourceIdentity = fmt.Sprintf("%s/%d", api.UID, api.Generation)
 	}
+	if databaseBinding != "" {
+		sourceIdentity += "/" + databaseBinding
+		spec.managedDatabaseBinding = databaseBinding
+		spec.managedDatabaseImage = d["managedDatabaseImage"]
+	}
 	if !classify {
 		spec.availableBytes, _ = strconv.ParseUint(d["availableBytes"], 10, 64)
 		spec.sourceBytes, _ = strconv.ParseUint(d["mlmdDatabaseBytes"], 10, 64)
+		spec.legacyTasksBytes, err = mlmdLegacyTasksBytes(d)
+		if err != nil {
+			return nil, "", nil
+		}
 		if spec.availableBytes == 0 || spec.sourceBytes == 0 {
 			return nil, "", nil
 		}
@@ -224,13 +251,17 @@ func (r *DSPAReconciler) reconcileMLMDPreflight(ctx context.Context, dspa *dspav
 		return ctrl.Result{}, fmt.Errorf("read MLMD preflight preparation: %w", err)
 	}
 	switch blockedReason {
+	case mlmdManagedDatabaseUpgradeRequired:
+		return block(blockedReason, "The bundled MariaDB 10.5 image requires a qualified database upgrade before MLMD preflight.")
+	case mlmdManagedDatabaseUnverified:
+		return block(blockedReason, "Verify the managed MariaDB Service, Deployment, PVC, and pinned image in the upgrade preparation profile.")
 	case mlmdSchedulerDeploymentRequired:
 		return block(blockedReason, "MLMD cutover requires an existing scheduler Deployment owned by this DSPA.")
 	case mlmdPreflightTLSRequired:
 		return block(blockedReason, "The preflight MySQL DSN must verify the server certificate and hostname. Set tls=true and disable plaintext fallback.")
 	}
 	if profile == nil {
-		return block("PreflightProfileUnavailable", "The external MySQL preflight profile or live source identity could not be verified.")
+		return block("PreflightProfileUnavailable", "The database preflight profile or live source identity could not be verified.")
 	}
 	poll := ctrl.Result{RequeueAfter: mlmdPollInterval}
 	attempt := status.Attempt
@@ -244,6 +275,7 @@ func (r *DSPAReconciler) reconcileMLMDPreflight(ctx context.Context, dspa *dspav
 			ID: id, DSPAUID: string(dspa.UID), Step: step,
 			TargetImage: profile.targetImage, InputFingerprint: profile.fingerprint,
 			DatabaseIdentity: mlmdDatabaseIdentity(dspa), FreshCandidate: status.FreshCandidate,
+			ManagedDatabaseBinding: profile.managedDatabaseBinding, ManagedDatabaseImage: profile.managedDatabaseImage,
 			Scheduler: profile.scheduler, Job: &dspav1.MLMDUpgradeJob{Name: "mlmd-preflight-" + id},
 		}
 		if api != nil {
@@ -321,6 +353,13 @@ func (r *DSPAReconciler) reconcileMLMDPreflight(ctx context.Context, dspa *dspav
 	return poll, nil
 }
 
+func mlmdLegacyTasksBytes(data map[string]string) (uint64, error) {
+	if raw := data["legacyTasksBytes"]; raw != "" {
+		return strconv.ParseUint(raw, 10, 64)
+	}
+	return 0, nil
+}
+
 func mlmdPreflightJob(namespace string, dspa *dspav1.DataSciencePipelinesApplication, attempt *dspav1.MLMDUpgradeAttempt, profile *mlmdPreflightProfile) *batchv1.Job {
 	labels := map[string]string{
 		config.MLMDCheckLabel: "preflight", mlmdDSPAUIDLabel: attempt.DSPAUID,
@@ -338,6 +377,9 @@ func mlmdPreflightJob(namespace string, dspa *dspav1.DataSciencePipelinesApplica
 			fmt.Sprintf("--available-disk-bytes=%d", profile.availableBytes),
 			fmt.Sprintf("--mlmd-database-bytes=%d", profile.sourceBytes),
 		)
+	}
+	if profile.legacyTasksBytes > 0 {
+		args = append(args, fmt.Sprintf("--legacy-tasks-bytes=%d", profile.legacyTasksBytes))
 	}
 	if profile.headers {
 		items = append(items, corev1.KeyToPath{Key: "mlmd-headers", Path: "mlmd-headers"})

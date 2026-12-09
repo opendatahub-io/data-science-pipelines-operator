@@ -6,10 +6,13 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,14 +41,151 @@ const (
 	mlmdMigrating             = "Migrating"
 	mlmdVerifyNative          = "VerifyingNative"
 	mlmdMigrationJobFinalizer = "datasciencepipelinesapplications.opendatahub.io/mlmd-result"
+	mlmdApprovedInputsVersion = 1
+	mlmdCompletedMigrationTTL = int32(86400)
 )
 
+var errMLMDPreparationChanged = errors.New("the approved MLMD preparation ConfigMap changed")
+
+func (r *DSPAReconciler) reconcileCompletedMLMDMigrationRetention(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication) error {
+	status := dspa.Status.MLMDUpgrade
+	if status == nil || status.Phase != dspav1.MLMDUpgradeComplete || status.Attempt == nil {
+		return nil
+	}
+	attempt := status.Attempt
+	namespace := os.Getenv("DSPO_NAMESPACE")
+	if attempt.Postwrite == nil || attempt.Step != string(dspav1.MLMDUpgradeComplete) ||
+		attempt.DSPAUID == "" || attempt.DSPAUID != string(dspa.UID) || attempt.DatabaseIdentity == "" ||
+		namespace == "" || namespace == dspa.Namespace {
+		return nil
+	}
+	ref := attempt.Postwrite.Migration
+	if ref.UID == "" || ref.Name != mlmdPrewriteJobName(attempt, "migrate") {
+		return nil
+	}
+	job := &batchv1.Job{}
+	if err := r.liveReader().Get(ctx, client.ObjectKey{Namespace: namespace, Name: ref.Name}, job); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if string(job.UID) != ref.UID || job.Labels[config.MLMDCheckLabel] != "migrate" ||
+		job.Labels[mlmdDSPAUIDLabel] != attempt.DSPAUID || job.Annotations[mlmdDSPAName] != dspa.Name ||
+		job.Annotations[mlmdDSPANamespace] != dspa.Namespace {
+		return errors.New("the completed migration Job identity changed")
+	}
+	if !slices.ContainsFunc(job.Status.Conditions, func(condition batchv1.JobCondition) bool {
+		return condition.Status == corev1.ConditionTrue && condition.Type == batchv1.JobComplete
+	}) {
+		return errors.New("the recorded migration Job has no successful terminal condition")
+	}
+
+	// Retain only sanitized evidence in the operator namespace. The receipt has
+	// no DSPA owner reference and survives Job or DSPA deletion.
+	receipt := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: mlmdPrewriteJobName(attempt, "migration-result")},
+		Immutable:  ptr.To(true),
+		Data: map[string]string{
+			"version": "1", "status": "complete", "schema": "native",
+			"attemptID": attempt.ID, "dspaUID": attempt.DSPAUID, "databaseIdentity": attempt.DatabaseIdentity,
+			"jobName": ref.Name, "jobUID": ref.UID,
+		},
+	}
+	recorded := &corev1.ConfigMap{}
+	err := r.liveReader().Get(ctx, client.ObjectKeyFromObject(receipt), recorded)
+	if apierrors.IsNotFound(err) {
+		result, err := r.readMLMDDrainCheckResult(ctx, job)
+		if err != nil {
+			return err
+		}
+		if result.Version != 1 || result.Status != "complete" {
+			return errors.New("the completed migration Job has no verified result to retain")
+		}
+		if err := r.Create(ctx, receipt); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else if !ptr.Deref(recorded.Immutable, false) || recorded.DeletionTimestamp != nil ||
+		len(recorded.OwnerReferences) != 0 || !maps.Equal(recorded.Data, receipt.Data) {
+		return errors.New("the retained migration completion receipt does not match the recorded Job")
+	}
+
+	if job.Spec.TTLSecondsAfterFinished != nil && !slices.Contains(job.Finalizers, mlmdMigrationJobFinalizer) {
+		return nil
+	}
+	base := job.DeepCopy()
+	if job.Spec.TTLSecondsAfterFinished == nil {
+		job.Spec.TTLSecondsAfterFinished = ptr.To(mlmdCompletedMigrationTTL)
+	}
+	job.Finalizers = slices.DeleteFunc(job.Finalizers, func(value string) bool { return value == mlmdMigrationJobFinalizer })
+	return r.Patch(ctx, job, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
 type mlmdPostwriteInputs struct {
-	profile                         *mlmdCutoverProfile
-	migration, runtime, probe, read *corev1.Secret
-	address                         string
-	serverUUID                      string
-	availableBytes, sourceBytes     uint64
+	profile                                       *mlmdCutoverProfile
+	preparation                                   *corev1.ConfigMap
+	migration, runtime, probe, read               *corev1.Secret
+	address                                       string
+	serverUUID                                    string
+	availableBytes, sourceBytes, legacyTasksBytes uint64
+}
+
+func mlmdApprovedInputDigest(value any) (string, error) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "", fmt.Errorf("encode approved MLMD inputs: %w", err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(encoded)), nil
+}
+
+func mlmdPreparationDataDigest(prepared *corev1.ConfigMap) (string, error) {
+	return mlmdApprovedInputDigest(struct {
+		Data       map[string]string `json:"data,omitempty"`
+		BinaryData map[string][]byte `json:"binaryData,omitempty"`
+	}{Data: prepared.Data, BinaryData: prepared.BinaryData})
+}
+
+func mlmdSnapshotApprovedInputs(dspa *dspav1.DataSciencePipelinesApplication, prepared *corev1.ConfigMap) (*dspav1.MLMDApprovedInputs, error) {
+	if prepared == nil || prepared.UID == "" {
+		return nil, fmt.Errorf("the approved MLMD preparation ConfigMap has no verified identity")
+	}
+	spec, err := mlmdApprovedInputDigest(dspa.Spec)
+	if err != nil {
+		return nil, err
+	}
+	data, err := mlmdPreparationDataDigest(prepared)
+	if err != nil {
+		return nil, err
+	}
+	return &dspav1.MLMDApprovedInputs{
+		Version: mlmdApprovedInputsVersion, DSPASpecDigest: spec,
+		PreparationUID: string(prepared.UID), PreparationDataDigest: data,
+	}, nil
+}
+
+func mlmdApprovedDSPASpecMatches(dspa *dspav1.DataSciencePipelinesApplication, checkpoint *dspav1.MLMDPostwriteCheckpoint) (bool, error) {
+	if checkpoint.ApprovedInputs == nil {
+		return checkpoint.Generation == dspa.Generation, nil
+	}
+	if checkpoint.ApprovedInputs.Version != mlmdApprovedInputsVersion {
+		return false, nil
+	}
+	digest, err := mlmdApprovedInputDigest(dspa.Spec)
+	return err == nil && digest == checkpoint.ApprovedInputs.DSPASpecDigest, err
+}
+
+func mlmdApprovedPreparationMatches(prepared *corev1.ConfigMap, approvedVersion string, checkpoint *dspav1.MLMDPostwriteCheckpoint) (bool, error) {
+	if prepared.UID == "" || prepared.DeletionTimestamp != nil {
+		return false, nil
+	}
+	if checkpoint == nil || checkpoint.ApprovedInputs == nil {
+		return prepared.ResourceVersion == approvedVersion, nil
+	}
+	approved := checkpoint.ApprovedInputs
+	if approved.Version != mlmdApprovedInputsVersion || string(prepared.UID) != approved.PreparationUID {
+		return false, nil
+	}
+	digest, err := mlmdPreparationDataDigest(prepared)
+	return err == nil && digest == approved.PreparationDataDigest, err
 }
 
 func (r *DSPAReconciler) readMLMDPostwriteInputs(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, attempt *dspav1.MLMDUpgradeAttempt, profile *mlmdCutoverProfile) (*mlmdPostwriteInputs, error) {
@@ -57,6 +197,9 @@ func (r *DSPAReconciler) readMLMDPostwriteInputs(ctx context.Context, dspa *dspa
 	}
 	if mlmdDatabaseIdentity(dspa) != attempt.DatabaseIdentity || attempt.DatabaseIdentity == "" {
 		return nil, nil
+	}
+	if matches, err := r.mlmdManagedDatabaseBindingMatches(ctx, dspa, attempt); err != nil || !matches {
+		return nil, err
 	}
 	var verifiedDatabase struct {
 		ServerUUID string `json:"serverUUID"`
@@ -92,15 +235,29 @@ func (r *DSPAReconciler) readMLMDPostwriteInputs(ctx context.Context, dspa *dspa
 	if err != nil || prepared == nil {
 		return nil, err
 	}
-	inputs := &mlmdPostwriteInputs{profile: profile, migration: &corev1.Secret{}, runtime: &corev1.Secret{}, probe: &corev1.Secret{}, read: &corev1.Secret{}}
+	matches, err := mlmdApprovedPreparationMatches(prepared, data["preparationResourceVersion"], attempt.Postwrite)
+	if err != nil {
+		return nil, err
+	}
+	if !matches {
+		if attempt.Postwrite != nil {
+			return nil, errMLMDPreparationChanged
+		}
+		return nil, nil
+	}
+	inputs := &mlmdPostwriteInputs{profile: profile, preparation: prepared, migration: &corev1.Secret{}, runtime: &corev1.Secret{}, probe: &corev1.Secret{}, read: &corev1.Secret{}}
 	inputs.serverUUID = verifiedDatabase.ServerUUID
-	if prepared.Data["targetImage"] != attempt.TargetImage || data["preparationResourceVersion"] != prepared.ResourceVersion ||
+	if prepared.Data["targetImage"] != attempt.TargetImage ||
 		data["migrationSecret"] == prepared.Data["preflightSecret"] {
 		return nil, nil
 	}
 	inputs.address = prepared.Data["mlmdAddress"]
 	inputs.availableBytes, _ = strconv.ParseUint(prepared.Data["availableBytes"], 10, 64)
 	inputs.sourceBytes, _ = strconv.ParseUint(prepared.Data["mlmdDatabaseBytes"], 10, 64)
+	inputs.legacyTasksBytes, err = mlmdLegacyTasksBytes(prepared.Data)
+	if err != nil {
+		return nil, nil
+	}
 	if _, _, err := net.SplitHostPort(inputs.address); err != nil || inputs.availableBytes == 0 || inputs.sourceBytes == 0 {
 		return nil, nil
 	}
@@ -132,7 +289,7 @@ func (r *DSPAReconciler) readMLMDPostwriteInputs(ctx context.Context, dspa *dspa
 	fenceDSN, fenceErr := mysql.ParseDSN(strings.TrimSpace(string(profile.secret.Data["mysql-fence-dsn"])))
 	backupDSN, backupErr := mysql.ParseDSN(strings.TrimSpace(string(profile.secret.Data["mysql-backup-dsn"])))
 	readDSN, readErr := mysql.ParseDSN(strings.TrimSpace(string(inputs.read.Data["mysql-dsn"])))
-	db := dspa.Spec.Database.ExternalDB
+	db := mlmdDatabaseEndpoint(dspa)
 	if err != nil || dsn.Net != "tcp" || dsn.Addr != net.JoinHostPort(db.Host, db.Port) || dsn.DBName != db.DBName ||
 		dsn.User == data["legacyWriter"] || dsn.User == data["mlmdReader"] || dsn.User == data["runtimeUsername"] ||
 		dsn.TLSConfig != "true" || runtimeErr != nil || runtimeDSN.User != data["runtimeUsername"] ||
@@ -150,10 +307,10 @@ func (r *DSPAReconciler) readMLMDPostwriteInputs(ctx context.Context, dspa *dspa
 	return inputs, nil
 }
 
-func mlmdAuthorizeWrites(dspa *dspav1.DataSciencePipelinesApplication, now time.Time, inputs *mlmdPostwriteInputs) *dspav1.MLMDUpgradeStatus {
+func mlmdAuthorizeWrites(dspa *dspav1.DataSciencePipelinesApplication, now time.Time, inputs *mlmdPostwriteInputs) (*dspav1.MLMDUpgradeStatus, error) {
 	status := dspa.Status.MLMDUpgrade
 	if status == nil || status.Attempt == nil || status.Phase != dspav1.MLMDUpgradeDraining {
-		return nil
+		return nil, nil
 	}
 	attempt := status.Attempt
 	if attempt.Step != mlmdBackupVerified || attempt.Postwrite != nil || attempt.Prewrite == nil || attempt.DSPAUID != string(dspa.UID) ||
@@ -161,7 +318,11 @@ func mlmdAuthorizeWrites(dspa *dspav1.DataSciencePipelinesApplication, now time.
 		dspa.DeletionTimestamp != nil || dspa.Labels[mlmdDeferLabel] == "true" || !now.Before(attempt.Prewrite.Deadline.Time) ||
 		attempt.DatabaseIdentity != mlmdDatabaseIdentity(dspa) || !validMLMDMaintenanceArtifact(attempt.Prewrite.Backup) ||
 		!validMLMDMaintenanceArtifact(attempt.Prewrite.FenceSnapshot) {
-		return nil
+		return nil, nil
+	}
+	approved, err := mlmdSnapshotApprovedInputs(dspa, inputs.preparation)
+	if err != nil {
+		return nil, err
 	}
 	next := status.DeepCopy()
 	next.Attempt.Postwrite = &dspav1.MLMDPostwriteCheckpoint{
@@ -170,10 +331,11 @@ func mlmdAuthorizeWrites(dspa *dspav1.DataSciencePipelinesApplication, now time.
 		Migration:          dspav1.MLMDUpgradeJob{Name: mlmdPrewriteJobName(attempt, "migrate")},
 		MigrationSecretUID: string(inputs.migration.UID),
 		RuntimeSecretUID:   string(inputs.runtime.UID),
+		ApprovedInputs:     approved,
 	}
 	next.Phase, next.Attempt.Step = dspav1.MLMDUpgradeMigrating, mlmdMigrating
 	next.Reason, next.Message = mlmdMigrating, "Migration writes are authorized. Waiting for the pinned migration Job."
-	return next
+	return next, nil
 }
 
 func (r *DSPAReconciler) reconcileMLMDWriteAuthorization(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, status *dspav1.MLMDUpgradeStatus, profile *mlmdCutoverProfile) error {
@@ -213,7 +375,13 @@ func (r *DSPAReconciler) reconcileMLMDWriteAuthorization(ctx context.Context, ds
 	if live.UID != dspa.UID || live.ResourceVersion != dspa.ResourceVersion {
 		return fmt.Errorf("the DSPA changed during MLMD write authorization")
 	}
-	next := mlmdAuthorizeWrites(live, time.Now(), inputs)
+	if matches, err := r.mlmdManagedDatabaseBindingMatches(ctx, live, attempt); err != nil || !matches {
+		return err
+	}
+	next, err := mlmdAuthorizeWrites(live, time.Now(), inputs)
+	if err != nil {
+		return err
+	}
 	if next != nil {
 		*status = *next
 	}
@@ -257,6 +425,9 @@ func mlmdPostwriteJob(dspa *dspav1.DataSciencePipelinesApplication, attempt *dsp
 			"--recurring-deployment=" + attempt.Scheduler.Name, "--mlmd-tls", "--mlmd-address=" + inputs.address,
 			"--source-single-user", "--multi-user=false", "--available-disk-bytes=" + strconv.FormatUint(inputs.availableBytes, 10),
 			"--mlmd-database-bytes=" + strconv.FormatUint(inputs.sourceBytes, 10)}
+		if inputs.legacyTasksBytes > 0 {
+			args = append(args, "--legacy-tasks-bytes="+strconv.FormatUint(inputs.legacyTasksBytes, 10))
+		}
 		if len(inputs.migration.Data["mlmd-headers"]) > 0 {
 			pod.Volumes[0].Secret.Items = append(pod.Volumes[0].Secret.Items, corev1.KeyToPath{Key: "mlmd-headers", Path: "mlmd-headers"})
 			script += `cp /credentials/mlmd-headers /scratch/mlmd-headers; `
@@ -443,8 +614,12 @@ func (r *DSPAReconciler) reconcileMLMDPostwrite(ctx context.Context, dspa *dspav
 			ctx = verificationCtx
 		}
 	}
-	if checkpoint.Generation != dspa.Generation || attempt.DatabaseIdentity != mlmdDatabaseIdentity(dspa) {
-		return hold("CutoverRecoveryRequired", "The authorized DSPA or database identity changed.")
+	specMatches, err := mlmdApprovedDSPASpecMatches(dspa, checkpoint)
+	if err != nil {
+		return poll, true, err
+	}
+	if !specMatches || attempt.DatabaseIdentity != mlmdDatabaseIdentity(dspa) {
+		return hold("CutoverRecoveryRequired", "The approved DSPA spec or database identity changed.")
 	}
 	if dspa.DeletionTimestamp != nil {
 		return hold("CutoverRecoveryRequired", "DSPA deletion requires recovery of the authorized cutover. Existing Jobs retain their configured deadline.")
@@ -460,11 +635,22 @@ func (r *DSPAReconciler) reconcileMLMDPostwrite(ctx context.Context, dspa *dspav
 		return hold("CutoverRecoveryRequired", "The approved cutover profile is unavailable.")
 	}
 	inputs, err := r.readMLMDPostwriteInputs(ctx, dspa, attempt, profile)
+	if errors.Is(err, errMLMDPreparationChanged) {
+		return hold("CutoverRecoveryRequired", "The preflight ConfigMap no longer matches the approved revision or data and identity.")
+	}
 	if err != nil {
 		return poll, true, err
 	}
 	if inputs == nil || checkpoint.MigrationSecretUID != string(inputs.migration.UID) || checkpoint.RuntimeSecretUID != string(inputs.runtime.UID) {
 		return hold("CutoverRecoveryRequired", "The approved migration or target runtime binding is unavailable.")
+	}
+	if checkpoint.ApprovedInputs == nil {
+		// Both legacy revision checks passed. Commit the baseline before taking any forward action.
+		checkpoint.ApprovedInputs, err = mlmdSnapshotApprovedInputs(dspa, inputs.preparation)
+		if err != nil {
+			return poll, true, err
+		}
+		return poll, true, r.commitMLMDStatus(ctx, dspa, status)
 	}
 	if attempt.Step != mlmdMigrating && attempt.Step != mlmdVerifyNative {
 		return r.reconcileMLMDTarget(ctx, dspa, status, inputs)

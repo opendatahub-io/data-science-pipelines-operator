@@ -164,10 +164,7 @@ func legacyAPIAvailable(deployment *appsv1.Deployment) bool {
 }
 
 func mlmdDatabaseIdentity(dspa *dspav1.DataSciencePipelinesApplication) string {
-	if dspa.Spec.Database == nil || dspa.Spec.Database.ExternalDB == nil {
-		return ""
-	}
-	db := dspa.Spec.Database.ExternalDB
+	db := mlmdDatabaseEndpoint(dspa)
 	if db.Host == "" || db.Port == "" || db.DBName == "" {
 		return ""
 	}
@@ -215,7 +212,7 @@ func (r *DSPAReconciler) reconcileMLMDUpgrade(ctx context.Context, dspa *dspav1.
 		return requeue, true, fmt.Errorf("the completed MLMD cutover database or API ownership changed")
 	}
 	if current == nil && !legacy && !mixedRollout {
-		if identity == "" {
+		if identity == "" || (mlmdManagedDatabase(dspa) && (api == nil || !previouslyServed)) {
 			return ctrl.Result{}, false, nil
 		}
 		if api != nil || !previouslyServed {

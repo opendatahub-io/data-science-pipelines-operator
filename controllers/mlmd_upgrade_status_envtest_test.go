@@ -24,6 +24,7 @@ import (
 
 	dspav1 "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -31,7 +32,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
-func TestMLMDFreshCandidateStatusRoundTrip(t *testing.T) {
+func newMLMDStatusTestClient(t *testing.T) client.Client {
+	t.Helper()
 	env := &envtest.Environment{
 		CRDDirectoryPaths: []string{filepath.Join("..", "config", "crd", "bases",
 			"datasciencepipelinesapplications.opendatahub.io_datasciencepipelinesapplications.yaml")},
@@ -41,10 +43,15 @@ func TestMLMDFreshCandidateStatusRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, env.Stop()) })
 	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, dspav1.AddToScheme(scheme))
 	kube, err := client.New(cfg, client.Options{Scheme: scheme})
 	require.NoError(t, err)
+	return kube
+}
 
+func TestMLMDFreshCandidateStatusRoundTrip(t *testing.T) {
+	kube := newMLMDStatusTestClient(t)
 	ctx := t.Context()
 	r := &DSPAReconciler{Client: kube}
 	dspa := &dspav1.DataSciencePipelinesApplication{
@@ -87,4 +94,52 @@ func TestMLMDFreshCandidateStatusRoundTrip(t *testing.T) {
 	cleared.FreshCandidate = false
 	require.NoError(t, r.commitMLMDStatus(ctx, dspa, cleared))
 	checkStoredCandidate(false)
+}
+
+func TestMLMDApprovedInputsStatusRoundTrip(t *testing.T) {
+	kube := newMLMDStatusTestClient(t)
+	ctx := t.Context()
+	r := &DSPAReconciler{Client: kube}
+	dspa := &dspav1.DataSciencePipelinesApplication{
+		ObjectMeta: metav1.ObjectMeta{Name: "approved-inputs", Namespace: "default"},
+		Spec:       dspav1.DSPASpec{DSPVersion: "v2", ObjectStorage: &dspav1.ObjectStorage{}},
+	}
+	require.NoError(t, kube.Create(ctx, dspa))
+	key := client.ObjectKeyFromObject(dspa)
+	prepared := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "preparation", Namespace: "default"},
+		Data:       map[string]string{"mlmdAddress": "mlmd.example:8080"},
+		BinaryData: map[string][]byte{"fixture": {1, 2, 3}},
+	}
+	require.NoError(t, kube.Create(ctx, prepared))
+
+	legacy := &dspav1.MLMDUpgradeStatus{
+		Phase: dspav1.MLMDUpgradeMigrating, Reason: mlmdMigrating,
+		Attempt: &dspav1.MLMDUpgradeAttempt{
+			ID: "attempt", DSPAUID: string(dspa.UID), Step: mlmdMigrating,
+			TargetImage: "target-image", InputFingerprint: "preflight-fingerprint",
+			Postwrite: &dspav1.MLMDPostwriteCheckpoint{
+				AuthorizedAt: metav1.Now(), Generation: dspa.Generation,
+				Migration:          dspav1.MLMDUpgradeJob{Name: "mlmd-migrate-attempt"},
+				MigrationSecretUID: "migration-secret", RuntimeSecretUID: "runtime-secret",
+			},
+		},
+	}
+	require.NoError(t, r.commitMLMDStatus(ctx, dspa, legacy))
+	stored := &dspav1.DataSciencePipelinesApplication{}
+	require.NoError(t, kube.Get(ctx, key, stored))
+	require.Nil(t, stored.Status.MLMDUpgrade.Attempt.Postwrite.ApprovedInputs)
+
+	approved, err := mlmdSnapshotApprovedInputs(stored, prepared)
+	require.NoError(t, err)
+	next := stored.Status.MLMDUpgrade.DeepCopy()
+	next.Attempt.Postwrite.ApprovedInputs = approved
+	require.NoError(t, r.commitMLMDStatus(ctx, stored, next))
+
+	readBack := &dspav1.DataSciencePipelinesApplication{}
+	require.NoError(t, kube.Get(ctx, key, readBack))
+	require.Equal(t, approved, readBack.Status.MLMDUpgrade.Attempt.Postwrite.ApprovedInputs)
+	matched, err := mlmdApprovedDSPASpecMatches(readBack, readBack.Status.MLMDUpgrade.Attempt.Postwrite)
+	require.NoError(t, err)
+	require.True(t, matched)
 }

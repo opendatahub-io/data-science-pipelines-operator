@@ -438,5 +438,5 @@ func verifyTargetDatabase(ctx context.Context, args []string) error {
 	}
 	db := sql.OpenDB(connector)
 	defer db.Close()
-	return verifyMySQL(ctx, db, cfg, serverUUID, identity, legacyWriter)
+	return verifyDatabase(ctx, db, cfg, serverUUID, identity, legacyWriter)
 }

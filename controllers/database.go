@@ -291,6 +291,11 @@ func (r *DSPAReconciler) ReconcileDatabase(ctx context.Context, dsp *dspav1.Data
 	if externalDBSpecified {
 		log.Info("Using externalDB, bypassing database deployment.")
 	} else if deployMariaDB || deployDefaultDB {
+		if params.managedDatabaseBootstrap != nil {
+			bootstrap := *params
+			bootstrap.DBConnection = *params.managedDatabaseBootstrap
+			params = &bootstrap
+		}
 		if !databaseCredentialsProvided {
 			err := r.Apply(dsp, params, dbSecret)
 			if err != nil {

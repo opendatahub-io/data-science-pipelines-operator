@@ -80,6 +80,7 @@ type DSPAParams struct {
 	APIServerWorkspaceJSON                string
 	WebhookAnnotations                    map[string]string
 	MLMDRuntimeDB                         *dspa.ExternalDB
+	managedDatabaseBootstrap              *DBConnection
 	DBConnection
 	ObjectStorageConnection
 	CredentialsMode           *dspa.CredentialsMode
@@ -427,12 +428,9 @@ func (p *DSPAParams) SetupDBParams(ctx context.Context, dsp *dspa.DataSciencePip
 		setStringDefault(config.MariaDBName, &p.MariaDB.DBName)
 		setResourcesDefault(config.MariaDBResourceRequirements, &p.MariaDB.Resources)
 
-		p.DBConnection.Host = fmt.Sprintf(
-			"%s.%s.svc.cluster.local",
-			config.MariaDBHostPrefix+"-"+p.Name,
-			p.Namespace,
-		)
-		p.DBConnection.Port = config.MariaDBHostPort
+		endpoint := managedMariaDBEndpoint(dsp)
+		p.DBConnection.Host = endpoint.Host
+		p.DBConnection.Port = endpoint.Port
 		p.DBConnection.Username = p.MariaDB.Username
 		p.DBConnection.DBName = p.MariaDB.DBName
 		// By Default OOB mariadb is not tls enabled
@@ -465,6 +463,23 @@ func (p *DSPAParams) SetupDBParams(ctx context.Context, dsp *dspa.DataSciencePip
 		p.DBConnection.Password = dbPassword
 		decodedPasswordBytes, _ := base64.StdEncoding.DecodeString(dbPassword)
 		p.DBConnection.DecodedPassword = string(decodedPasswordBytes)
+		if p.MLMDRuntimeDB != nil {
+			bootstrap := p.DBConnection
+			p.managedDatabaseBootstrap = &bootstrap
+			binding := p.MLMDRuntimeDB
+			pass, err := p.RetrieveSecret(ctx, client, binding.PasswordSecret.Name, binding.PasswordSecret.Key, log)
+			if err != nil {
+				return fmt.Errorf("read managed database runtime credentials: %w", err)
+			}
+			p.DBConnection.Username = binding.Username
+			p.DBConnection.CredentialsSecret = binding.PasswordSecret
+			p.DBConnection.Password = pass
+			decoded, err := base64.StdEncoding.DecodeString(pass)
+			if err != nil {
+				return fmt.Errorf("decode managed database runtime credentials: %w", err)
+			}
+			p.DBConnection.DecodedPassword = string(decoded)
+		}
 	}
 
 	// User specified custom Extra parameters will always take precedence.

@@ -181,6 +181,14 @@ func (r *DSPAReconciler) reconcileMLMDDrain(ctx context.Context, dspa *dspav1.Da
 		return slow, true, nil
 	}
 	if !mlmdIsRestoring(attempt.Step) {
+		matches, err := r.mlmdManagedDatabaseBindingMatches(ctx, dspa, attempt)
+		if err != nil {
+			return ctrl.Result{}, true, err
+		}
+		if !matches {
+			mlmdBeginRestore(next, "ManagedDatabaseBindingChanged")
+			return ctrl.Result{RequeueAfter: time.Second}, true, r.commitMLMDStatus(ctx, dspa, next)
+		}
 		fingerprint, err := r.mlmdTrafficFingerprint(ctx, dspa, attempt)
 		if err != nil {
 			return ctrl.Result{}, true, err

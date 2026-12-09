@@ -479,6 +479,14 @@ spec:
       {{ end }}
       serviceAccountName: {{.APIServerDefaultResourceName}}
       volumes:
+        {{ if .MLMDRuntimeDB }}
+        - name: cutover-db
+          secret:
+            secretName: {{ .DBConnection.CredentialsSecret.Name | printf "%q" }}
+            items:
+              - key: {{ .DBConnection.CredentialsSecret.Key | printf "%q" }}
+                path: password
+        {{ end }}
         - name: proxy-tls
           secret:
             secretName: ds-pipelines-proxy-tls-{{.Name}}

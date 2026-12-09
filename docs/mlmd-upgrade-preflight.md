@@ -2,6 +2,16 @@
 
 DSPO holds a detected legacy DSPA on its existing operands while it runs read-only preflight. Preflight leaves public access and scheduling available. DSPO reports readiness through `status.mlmdUpgrade`. A successful check stays at `DrainBoundaryUnqualified` until it can verify the release RBAC transition and the OpenShift qualification receipt.
 
+## Operator-managed MariaDB
+
+The managed path applies to the existing DSPA, Service, Deployment and bound PVC. The release must qualify the bundled database image and the storage upgrade from MariaDB 10.5 before enabling cutover. DSPO reports `ManagedDatabaseUpgradeRequired` for the shipped 10.5 image and does not update the database image or volume. Provide a verified backup and recovery procedure for the database engine upgrade before attempting it. The managed maintenance path is scoped to MariaDB 10.11 and requires at least 16 KiB InnoDB pages.
+
+Add `managedDatabaseImage` to the existing preparation ConfigMap. Set it to the digest-pinned, qualified image used by the managed database Deployment. Use the TCP readiness probe from the managed database template so that locking the legacy SQL user does not remove the database from its Service. DSPO checks the running image and records a binding to the live Service, Deployment, and bound PVC. Provide verified TLS and narrowly scoped access from the existing operator namespace to this DSPA's database for its MLMD Jobs. Include candidate API access in the qualified candidate policy and the database ingress policy. Limit both paths to the verified cutover workload identities. Enable MariaDB metadata lock instrumentation for the pinned KFP CLI as part of database qualification.
+
+For each MariaDB schema in the maintenance profile, the database administrator must provision a unique 64-character lowercase hexadecimal instance ID in `dspo_mlmd_identity.instances`. The table is in a separate administrator-controlled schema, with `schema_name` as the primary key and `instance_id` as a required value. Give accounts verified by the maintenance commands only `SELECT` on that table. Leave the original writer without access to the identity schema. Use the existing `serverUUID` and `mlmdServerUUID` fields with values `mariadb:<instance ID>` for MariaDB endpoints. The MySQL profile continues to use server UUIDs. For MariaDB, the fence account needs direct `PROCESS`, account-management and connection-termination privileges, plus `SELECT` on `mysql.*` so MariaDB permits `SHOW GRANTS` for the legacy account. The digest-pinned maintenance image must provide `mariadb-dump` with TLS hostname verification, and its backup must pass the existing restore qualification.
+
+If the CLI cannot measure the legacy tasks table's allocation independently, add the measured `legacyTasksBytes` to the preparation profile. DSPO carries the same value through source preflight and migration. Keep the target runtime account distinct from the legacy writer, the MLMD reader, and maintenance accounts. After cutover, DSPO uses the protected target credential for the API while leaving the managed database Deployment and PVC under the original DSPA.
+
 ## Prepare a DSPA
 
 In the DSPO operator namespace, create an administrator-owned ConfigMap named `mlmd-upgrade-<DSPA UID>`. The UID binds the profile to one installation even if a DSPA is recreated with the same name.
@@ -87,7 +97,16 @@ The image provides `/bin/mlmd-maintenance` with the fixed `backup-readiness`, `c
 
 DSPO records `StoppingLegacy` before scaling the saved Deployment to zero. It waits for the Deployment to observe the scale change and for its Pods to stop before committing a fence Job. Deferral or a pre-write failure waits for any outstanding maintenance Job, restores database access when fencing was attempted, and returns the API to its original replica count. An automatic rollback holds the same profile from retrying until the release owner supplies a newly qualified profile.
 
-Include `writerIsolationQualification` in the immutable drain receipt before enabling pre-write cutover. The referenced qualification must cover direct MySQL access and prove that the platform prevents unauthorized use of the legacy credentials, including by replacement or force-deleted workloads. These controls must remain in force while the rollback Job runs. DSPO checks the live drain boundary and verifies that the original writer and any replacement are stopped before starting database rollback. If DSPO cannot verify isolation, it retains the fence and reports `WriterIsolationUnverified`. After MySQL recovery, DSPO verifies the original API Deployment separately. If it is missing or changed, DSPO reports `LegacyAPIRecoveryRequired` and keeps maintenance active for administrator recovery.
+Include `writerIsolationQualification` in the immutable drain receipt before enabling pre-write cutover. The referenced qualification must cover direct MySQL access and prove that the platform prevents unauthorized use of the legacy credentials, including by replacement or force-deleted workloads. These controls must remain in force while the rollback Job runs. DSPO checks the live drain boundary and verifies that the original writer and any replacement are stopped before starting database rollback. If DSPO cannot verify isolation, it blocks rollback, keeps maintenance active, and reports `WriterIsolationUnverified`. A prior failed rollback may already have changed the fence or account locks. After MySQL recovery, DSPO verifies the original API Deployment separately. If it is missing or changed, DSPO reports `LegacyAPIRecoveryRequired` and keeps maintenance active for administrator recovery.
+
+For a terminally failed `restore-fence` Job, a release administrator with Job patch access in the protected operator namespace can request one retry for the same pre-write attempt. Apply the updated DSPA CRD before using this recovery procedure. Inspect the Job and its Pod logs and resolve the failure. Use the original Job name and UID from `status.mlmdUpgrade.attempt.prewrite.job` and keep the Job for evidence.
+
+```sh
+oc -n "$DSPO_NAMESPACE" annotate job "$ROLLBACK_JOB" \
+  "datasciencepipelinesapplications.opendatahub.io/retry-mlmd-rollback=$ROLLBACK_JOB_UID"
+```
+
+DSPO records the retry under `status.mlmdUpgrade.attempt.prewrite.restoreRetry`. It waits for the failed Job's Pods to stop and rechecks writer isolation and the pinned restore inputs before launching the retry. It resumes legacy API restoration only after a verified result. A missing or replaced Job, a completed Job with an unverified result, or a failed retry leaves maintenance active for administrator recovery. After write authorization, follow forward recovery.
 
 `BackupVerified` records evidence for the migration phase. DSPO restores legacy service at the pre-write deadline if authorization has yet to commit.
 
@@ -113,9 +132,56 @@ The fixture's `reads` array supplies four kinds of historical evidence, `run`, `
 
 DSPO reopens the exact backup and fence snapshot and requires remaining retention beyond the migration Job budget. It verifies the destination account bindings and rechecks the writer fence. It then commits `Migrating` on the resource version used to check deferral and deletion. After that commit, preserve the fence, snapshot, and backup and recover forward. If the original migration report is missing or the Job outcome is uncertain, leave maintenance active for administrator recovery. A retry that reports only native row counts lacks the skip evidence needed to reopen.
 
+Apply the updated DSPA CRD before rolling out the DSPO controller that writes `status.mlmdUpgrade.attempt.postwrite.approvedInputs`. At write authorization, DSPO records fingerprints of the full DSPA spec and the preflight ConfigMap's `data` and `binaryData`, together with the ConfigMap UID. A metadata-only ConfigMap edit can proceed. An exact reversion of the approved spec or data can resume an active attempt while its other safety checks still pass. Keep the original ConfigMap in place. DSPO backfills older checkpoints only while the original DSPA generation and ConfigMap resource version still match. A committed reopening closure requires forward recovery.
+
 DSPO exposes the canonical target after the MLMD-free restart, native smoke, historical and schedule checks pass. It verifies the owned scheduler Deployment and its qualified image before restoring submission permissions and the saved scale, including zero. It verifies authenticated public access before recording `Complete`. If access verification fails or DSPO detects an unqualified API image during reopening, it returns the Route to maintenance and pauses submissions while retaining the native database. Keep the cutover profile, runtime Secret, and completion evidence available. Any future credential rotation must preserve the verified database binding.
 
+After `Complete`, ordinary reconciliation preserves the scheduler Deployment's live replica count, including administrator changes. If the Deployment is recreated for the same DSPA and database, DSPO initializes it with the saved pre-cutover count, including zero.
+
+After `Complete` is committed, DSPO retains a sanitized migration receipt in the immutable `mlmd-migration-result-<attempt ID>` ConfigMap in the operator namespace. It then sets a one-day TTL on the successful migration Job. Kubernetes measures that time from when the Job finished, so the Job and its Pods may expire immediately after a long cutover. Keep the receipt with the other recovery evidence. Failed Jobs and Jobs without verifiable results stay available for recovery.
+
 DSPO records a five-minute verification deadline before opening the public Route. The budget includes Route convergence, Job creation and execution, and reading the result. It survives operator restarts. If verification is still inconclusive at expiry, DSPO reports `ReopenVerificationExpired` and restores maintenance and DSPA-specific submission restrictions for forward recovery. It restores the namespace-wide admission guard only after verifying that the namespace still belongs to a single DSPA. Use the operator logs to diagnose probe failures.
+
+### Rotate the runtime password after cutover
+
+Apply the updated DSPA CRD before using runtime credential rotation.
+
+After `Complete`, a release administrator can approve a new immutable password Secret in the DSPA namespace for the existing runtime account. Give it a different name from the active Secret to trigger a rollout. Use the same password key as `runtimePasswordKey` in the cutover profile and protect it with the same namespace controls as the current Secret. If the database supports overlapping passwords for this account, keep the current password valid during verification and rollout. Otherwise, coordinate the change with a service interruption.
+
+Create an immutable Secret named `mlmd-runtime-rotation-<DSPA UID>` in the operator namespace with these fields. Use the actual database endpoint, schema, and dedicated runtime username from the approved binding.
+
+| Field | Value |
+| --- | --- |
+| Annotation `datasciencepipelinesapplications.opendatahub.io/dspa-name` | DSPA name |
+| Annotation `datasciencepipelinesapplications.opendatahub.io/dspa-namespace` | DSPA namespace |
+| Data key `secretName` | Replacement password Secret name |
+| Data key `secretUID` | Replacement password Secret `metadata.uid` |
+| Data key `mysql-dsn` | A TCP DSN for the same runtime account with the replacement password and `tls=true` |
+
+DSPO verifies the replacement against the database identity and CA in the original maintenance Secret. It records the verified name and UID in `status.mlmdUpgrade.attempt.postwrite.runtimeCredential` and rolls the API Deployment using the new Secret. If verification fails, the existing binding remains active. Inspect the `mlmd-runtime-*` Job in the operator namespace, resolve the issue, and create a new request Secret with a new UID. Successful verification is valid for five minutes before activation. The request Secret can be removed once the new binding appears in status.
+
+Keep the previous password and Secret until the replacement is serving. Finish one rotation before requesting another. The status checkpoint confirms that DSPO accepted the binding. The Deployment can still be serving the previous revision at that point.
+
+1. Confirm that `status.mlmdUpgrade.attempt.postwrite.runtimeCredential` contains the replacement Secret's name and UID.
+2. Set `DSPA_NAME`, `DSPA_NAMESPACE`, `RUNTIME_SECRET_NAME`, and `RUNTIME_PASSWORD_KEY` for this rotation. Check that the Deployment's Pod template uses the replacement in both database password references and in the `cutover-db` volume before waiting for rollout completion. If the check fails, allow DSPO to reconcile and try again.
+
+   ```sh
+   deployment="deployment/ds-pipeline-$DSPA_NAME"
+   oc -n "$DSPA_NAMESPACE" get "$deployment" -o json |
+     jq -e --arg name "$RUNTIME_SECRET_NAME" --arg key "$RUNTIME_PASSWORD_KEY" '
+       .spec.template.spec as $pod
+       | ([$pod.containers[].env[]?
+           | select(.name == "DBCONFIG_PASSWORD" or .name == "DBCONFIG_MYSQLCONFIG_PASSWORD")
+           | .valueFrom.secretKeyRef]
+          | length == 2 and all(.name == $name and .key == $key))
+       and any($pod.volumes[]?; .name == "cutover-db" and .secret.secretName == $name
+         and any(.secret.items[]?; .key == $key and .path == "password"))
+     ' && oc -n "$DSPA_NAMESPACE" rollout status "$deployment"
+   ```
+
+3. Confirm the Pod template still points to the replacement and perform an authenticated API read that queries the database, such as listing pipeline runs. Then revoke the previous password and retire its Secret. Preserve the immutable cutover profile and original maintenance evidence for future verification.
+
+If rollout fails after DSPO activates the replacement, switch back through the same verification process. While the previous password and immutable Secret are still valid, replace the operator-namespace request Secret with a new immutable object containing the previous Secret's name and UID and its DSN. Wait for DSPO to record that binding, then repeat the Deployment and API checks before retiring the failed replacement. If the previous credential is already unusable, prepare another valid credential for the approved runtime account and submit it through the same process.
 
 ### Qualify backup and restore
 

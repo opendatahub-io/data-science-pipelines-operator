@@ -1850,10 +1850,34 @@ spec:
                         required:
                         - name
                         type: object
+                      managedDatabaseBinding:
+                        description: ManagedDatabaseBinding records the verified Service,
+                          Deployment, PVC and image.
+                        type: string
+                      managedDatabaseImage:
+                        type: string
                       postwrite:
                         description: MLMDPostwriteCheckpoint is the durable authorization
                           to write to the fenced database.
                         properties:
+                          approvedInputs:
+                            description: MLMDApprovedInputs identifies the DSPA spec
+                              and preparation data approved for migration writes.
+                            properties:
+                              dspaSpecDigest:
+                                type: string
+                              preparationDataDigest:
+                                type: string
+                              preparationUID:
+                                type: string
+                              version:
+                                type: integer
+                            required:
+                            - dspaSpecDigest
+                            - preparationDataDigest
+                            - preparationUID
+                            - version
+                            type: object
                           authorizedAt:
                             format: date-time
                             type: string
@@ -1889,6 +1913,19 @@ spec:
                               including Job creation and result observation.
                             format: date-time
                             type: string
+                          runtimeCredential:
+                            description: |-
+                              RuntimeCredential is the current replacement credential after cutover.
+                              RuntimeSecretUID continues to identify the originally authorized Secret.
+                            properties:
+                              secretName:
+                                type: string
+                              secretUID:
+                                type: string
+                            required:
+                            - secretName
+                            - secretUID
+                            type: object
                           runtimeSecretUID:
                             type: string
                           smokeJobUID:
@@ -1950,6 +1987,17 @@ spec:
                             type: string
                           readSecretUID:
                             type: string
+                          restoreRetry:
+                            description: RestoreRetry records the one administrator-approved
+                              retry alongside the failed Job.
+                            properties:
+                              name:
+                                type: string
+                              uid:
+                                type: string
+                            required:
+                            - name
+                            type: object
                           secretUID:
                             type: string
                         required:

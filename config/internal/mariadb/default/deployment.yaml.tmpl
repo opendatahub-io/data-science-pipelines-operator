@@ -45,6 +45,12 @@ spec:
           ports:
             - containerPort: 3306
           readinessProbe:
+            {{- if .MLMDRuntimeDB }}
+            # The cutover can lock the legacy SQL account while the database
+            # still serves the verified maintenance and runtime accounts.
+            tcpSocket:
+              port: 3306
+            {{- else }}
             exec:
               command:
                 - /bin/sh
@@ -53,6 +59,7 @@ spec:
                 - >-
                   MYSQL_PWD=$MYSQL_PASSWORD mysql -h 127.0.0.1 -u $MYSQL_USER -D
                   $MYSQL_DATABASE -e 'SELECT 1'
+            {{- end }}
             failureThreshold: 3
             initialDelaySeconds: 5
             periodSeconds: 10

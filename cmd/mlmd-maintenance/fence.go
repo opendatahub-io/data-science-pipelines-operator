@@ -112,7 +112,7 @@ func (m *maintenance) verifyReader(ctx context.Context) error {
 	if cfg.User != m.MLMDReader || cfg.User == m.mysql.User {
 		return errors.New("MLMD must use an independent database account")
 	}
-	if err := verifyMySQL(ctx, db, cfg, m.config.MLMDServerUUID, m.MLMDIdentity, m.LegacyWriter); err != nil {
+	if err := verifyDatabase(ctx, db, cfg, m.config.MLMDServerUUID, m.MLMDIdentity, m.LegacyWriter); err != nil {
 		return err
 	}
 	var readable bool
@@ -131,7 +131,7 @@ func (m *maintenance) verifyBackupCredentials(ctx context.Context) error {
 	if cfg.User == m.mysql.User {
 		return errors.New("backup and writer-fence accounts must be distinct")
 	}
-	if err := verifyMySQL(ctx, db, cfg, m.config.ServerUUID, m.DatabaseIdentity, m.LegacyWriter); err != nil {
+	if err := verifyDatabase(ctx, db, cfg, m.config.ServerUUID, m.DatabaseIdentity, m.LegacyWriter); err != nil {
 		return err
 	}
 	conn, err := db.Conn(ctx)
@@ -139,7 +139,7 @@ func (m *maintenance) verifyBackupCredentials(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
-	return verifyBackupGrants(ctx, conn, cfg.DBName)
+	return verifyBackupGrants(ctx, conn, cfg.DBName, m.usesMariaDB())
 }
 
 func (m *maintenance) readSnapshot(ctx context.Context) (*fenceSnapshot, error) {
@@ -165,8 +165,24 @@ func (m *maintenance) readSnapshot(ctx context.Context) (*fenceSnapshot, error) 
 	return &snapshot, nil
 }
 
+func (m *maintenance) writerAccountCatalog() (table, locked string) {
+	if m.usesMariaDB() {
+		return "mysql.global_priv", "COALESCE(JSON_TYPE(JSON_EXTRACT(Priv, '$.account_locked')) = 'BOOLEAN' AND JSON_UNQUOTE(JSON_EXTRACT(Priv, '$.account_locked')) = 'true', FALSE)"
+	}
+	return "mysql.user", "account_locked = 'Y'"
+}
+
+func (m *maintenance) processList() string {
+	if m.usesMariaDB() {
+		return "information_schema.PROCESSLIST"
+	}
+	return "performance_schema.processlist"
+}
+
 func (m *maintenance) writerAccounts(ctx context.Context) ([]writerAccount, error) {
-	rows, err := m.database.QueryContext(ctx, "SELECT Host, account_locked FROM mysql.user WHERE BINARY User=? ORDER BY BINARY Host", m.LegacyWriter)
+	table, locked := m.writerAccountCatalog()
+	query := "SELECT Host, IF(" + locked + ", 'Y', 'N') FROM " + table + " WHERE BINARY User=? ORDER BY BINARY Host"
+	rows, err := m.database.QueryContext(ctx, query, m.LegacyWriter)
 	if err != nil {
 		return nil, fmt.Errorf("find legacy writer accounts: %w", err)
 	}
@@ -248,7 +264,7 @@ func (m *maintenance) verifyFencePrivileges(ctx context.Context) error {
 				process = true
 			case "CREATE USER":
 				changeAccounts = true
-			case "CONNECTION_ADMIN", "SUPER":
+			case "CONNECTION_ADMIN", "CONNECTION ADMIN", "SUPER":
 				kill = true
 			case "ALL PRIVILEGES":
 				process, changeAccounts, kill = true, true, true
@@ -358,7 +374,7 @@ func (m *maintenance) fence(ctx context.Context) error {
 }
 
 func (m *maintenance) endLegacySessions(ctx context.Context) error {
-	rows, err := m.database.QueryContext(ctx, "SELECT ID FROM performance_schema.processlist WHERE BINARY USER=?", m.LegacyWriter)
+	rows, err := m.database.QueryContext(ctx, "SELECT ID FROM "+m.processList()+" WHERE BINARY USER=?", m.LegacyWriter)
 	if err != nil {
 		return fmt.Errorf("find legacy database sessions: %w", err)
 	}
@@ -387,7 +403,7 @@ func (m *maintenance) endLegacySessions(ctx context.Context) error {
 	}
 	for {
 		var connected bool
-		err := m.database.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM performance_schema.processlist WHERE BINARY USER=?)", m.LegacyWriter).Scan(&connected)
+		err := m.database.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM "+m.processList()+" WHERE BINARY USER=?)", m.LegacyWriter).Scan(&connected)
 		if err != nil {
 			return err
 		}
@@ -426,6 +442,14 @@ func (m *maintenance) createFence(ctx context.Context) error {
 	// Use the KFP view ABI. AttemptID lets restoration distinguish this
 	// attempt's view from any pre-existing fence.
 	writer := quotedLiteral(m.LegacyWriter)
+	table, locked := m.writerAccountCatalog()
+	processList := m.processList()
+	visibility := ""
+	if m.usesMariaDB() {
+		// Without direct PROCESS, MariaDB can hide another account's sessions.
+		visibility = "(SELECT COUNT(*) = 1 AND COALESCE(MAX(Process_priv = 'Y'), FALSE) FROM mysql.user " +
+			"WHERE BINARY CONCAT(User, '@', Host) = BINARY CURRENT_USER()) AND "
+	}
 	statement := "CREATE SQL SECURITY DEFINER VIEW " + fenceView + " AS SELECT " +
 		quotedLiteral(m.Namespace) + " AS Namespace, " +
 		quotedLiteral(m.API) + " AS OldAPI, " +
@@ -433,10 +457,10 @@ func (m *maintenance) createFence(ctx context.Context) error {
 		quotedLiteral(m.Scheduler) + " AS Scheduler, " +
 		quotedLiteral(m.SchedulerUID) + " AS SchedulerUID, " +
 		quotedLiteral(m.Attempt) + " AS AttemptID, " +
-		"EXISTS (SELECT 1 FROM mysql.user WHERE BINARY User=" + writer + ") " +
-		"AND NOT EXISTS (SELECT 1 FROM mysql.user WHERE BINARY User=" + writer + " AND account_locked <> 'Y') " +
-		"AND EXISTS (SELECT 1 FROM performance_schema.processlist WHERE ID=CONNECTION_ID()) " +
-		"AND NOT EXISTS (SELECT 1 FROM performance_schema.processlist WHERE BINARY USER=" + writer + ") AS WritersFenced"
+		visibility + "EXISTS (SELECT 1 FROM " + table + " WHERE BINARY User=" + writer + ") " +
+		"AND NOT EXISTS (SELECT 1 FROM " + table + " WHERE BINARY User=" + writer + " AND NOT (" + locked + ")) " +
+		"AND EXISTS (SELECT 1 FROM " + processList + " WHERE ID=CONNECTION_ID()) " +
+		"AND NOT EXISTS (SELECT 1 FROM " + processList + " WHERE BINARY USER=" + writer + ") AS WritersFenced"
 	if _, err := m.database.ExecContext(ctx, statement); err != nil {
 		return fmt.Errorf("publish the KFP writer fence: %w", err)
 	}

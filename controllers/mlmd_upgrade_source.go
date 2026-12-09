@@ -45,7 +45,7 @@ func (r *DSPAReconciler) verifyMLMDSource(ctx context.Context, dspa *dspav1.Data
 	if err != nil || api == nil || api.Spec.Selector == nil {
 		return "", nil
 	}
-	db := dspa.Spec.Database.ExternalDB
+	db := mlmdDatabaseEndpoint(dspa)
 	var env map[string]string
 	for _, c := range api.Spec.Template.Spec.Containers {
 		if c.Name == mlmdAPIContainer && c.Image == image {
@@ -110,17 +110,25 @@ func (r *DSPAReconciler) verifyMLMDSource(ctx context.Context, dspa *dspav1.Data
 		return "", nil
 	}
 
+	if ready, err := r.mlmdDeploymentUsesImage(ctx, api, mlmdAPIContainer, qualified.DigestStr()); err != nil || !ready {
+		return "", err
+	}
+	return fmt.Sprintf("%s/%s/%s/%d/%s", service.UID, service.ResourceVersion, metadata.UID, metadata.Generation, qualified.DigestStr()), nil
+}
+
+func (r *DSPAReconciler) mlmdDeploymentUsesImage(ctx context.Context, api *appsv1.Deployment, containerName, digest string) (bool, error) {
+	reader := r.liveReader()
 	selector, err := metav1.LabelSelectorAsSelector(api.Spec.Selector)
 	if err != nil || selector.Empty() {
-		return "", err
+		return false, err
 	}
 	replicas := &appsv1.ReplicaSetList{}
 	if err := reader.List(ctx, replicas, client.InNamespace(api.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return "", err
+		return false, err
 	}
 	pods := &corev1.PodList{}
 	if err := reader.List(ctx, pods, client.InNamespace(api.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return "", err
+		return false, err
 	}
 	ready := 0
 	for i := range pods.Items {
@@ -139,20 +147,17 @@ func (r *DSPAReconciler) verifyMLMDSource(ctx context.Context, dspa *dspav1.Data
 		if !owned {
 			continue
 		}
-		if !apiPodUsesDigest(pod, qualified.DigestStr()) {
-			return "", nil
+		if !podContainerUsesDigest(pod, containerName, digest) {
+			return false, nil
 		}
 		ready++
 	}
-	if ready == 0 || ready < int(ptr.Deref(api.Spec.Replicas, 1)) {
-		return "", nil
-	}
-	return fmt.Sprintf("%s/%s/%s/%d/%s", service.UID, service.ResourceVersion, metadata.UID, metadata.Generation, qualified.DigestStr()), nil
+	return ready > 0 && ready >= int(ptr.Deref(api.Spec.Replicas, 1)), nil
 }
 
-func apiPodUsesDigest(pod *corev1.Pod, digest string) bool {
+func podContainerUsesDigest(pod *corev1.Pod, containerName, digest string) bool {
 	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name != mlmdAPIContainer || !status.Ready {
+		if status.Name != containerName || !status.Ready {
 			continue
 		}
 		_, actual, found := strings.Cut(status.ImageID, "@")

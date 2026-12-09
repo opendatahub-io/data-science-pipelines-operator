@@ -38,7 +38,7 @@ func (m *maintenance) verifyDumpSource(ctx context.Context, allowFence bool) err
 	return nil
 }
 
-func verifyBackupGrants(ctx context.Context, conn *sql.Conn, schema string) error {
+func verifyBackupGrants(ctx context.Context, conn *sql.Conn, schema string, mariaDB bool) error {
 	grants, err := readGrants(ctx, conn, "SHOW GRANTS FOR CURRENT_USER")
 	if err != nil {
 		return err
@@ -50,6 +50,9 @@ func verifyBackupGrants(ctx context.Context, conn *sql.Conn, schema string) erro
 			return errors.New("backup account has grants outside the supported direct read-only permissions")
 		}
 		if scope == "*.*" && privileges == "USAGE" {
+			continue
+		}
+		if mariaDB && scope == "`dspo_mlmd_identity`.`instances`" && privileges == "SELECT" {
 			continue
 		}
 		if scope != quotedIdentifier(schema)+".*" {
@@ -78,7 +81,7 @@ func (m *maintenance) backup(ctx context.Context) (*artifact, error) {
 	if _, err := m.readSnapshot(ctx); err != nil {
 		return nil, err
 	}
-	if err := verifyBackupGrants(ctx, m.database, m.mysql.DBName); err != nil {
+	if err := verifyBackupGrants(ctx, m.database, m.mysql.DBName, m.usesMariaDB()); err != nil {
 		return nil, err
 	}
 	if err := m.verifyFence(ctx); err != nil {
@@ -108,10 +111,8 @@ func (m *maintenance) streamBackup(ctx context.Context) (*artifact, error) {
 	defer os.Remove(defaults)
 	dumpCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(dumpCtx, "mysqldump", "--defaults-file="+defaults,
-		"--single-transaction", "--skip-lock-tables", "--skip-add-locks", "--skip-triggers",
-		"--no-tablespaces", "--set-gtid-purged=OFF", "--hex-blob",
-		"--ignore-table="+m.mysql.DBName+"."+fenceView, m.mysql.DBName)
+	command, arguments := m.dumpCommand(defaults)
+	cmd := exec.CommandContext(dumpCtx, command, arguments...)
 	cmd.Env = append(os.Environ(), "TMPDIR="+m.scratch)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -168,7 +169,7 @@ func (m *maintenance) verifyRuntimeAccount(ctx context.Context) error {
 	if cfg.User != m.runtimeUser || cfg.User == m.mysql.User || cfg.User == m.MLMDReader {
 		return errors.New("target runtime account does not match its distinct approved identity")
 	}
-	return verifyMySQL(ctx, db, cfg, m.config.ServerUUID, m.DatabaseIdentity, m.LegacyWriter)
+	return verifyDatabase(ctx, db, cfg, m.config.ServerUUID, m.DatabaseIdentity, m.LegacyWriter)
 }
 
 func (m *maintenance) verifyBackupObject(ctx context.Context, ref artifact) error {
@@ -188,6 +189,17 @@ func (m *maintenance) verifyBackupObject(ctx context.Context, ref artifact) erro
 	return nil
 }
 
+func (m *maintenance) dumpCommand(defaults string) (string, []string) {
+	command := "mysqldump"
+	arguments := []string{"--defaults-file=" + defaults, "--single-transaction", "--skip-lock-tables", "--skip-add-locks", "--skip-triggers", "--no-tablespaces", "--hex-blob"}
+	if m.usesMariaDB() {
+		command = "mariadb-dump"
+	} else {
+		arguments = append(arguments, "--set-gtid-purged=OFF")
+	}
+	return command, append(arguments, "--ignore-table="+m.mysql.DBName+"."+fenceView, m.mysql.DBName)
+}
+
 func (m *maintenance) dumpCredentials() (string, error) {
 	host, port, err := net.SplitHostPort(m.mysql.Addr)
 	if err != nil {
@@ -198,7 +210,12 @@ func (m *maintenance) dumpCredentials() (string, error) {
 		return "", err
 	}
 	var settings strings.Builder
-	settings.WriteString("[client]\nprotocol=tcp\nssl-mode=VERIFY_IDENTITY\n")
+	settings.WriteString("[client]\nprotocol=tcp\n")
+	if m.usesMariaDB() {
+		settings.WriteString("ssl-verify-server-cert\n")
+	} else {
+		settings.WriteString("ssl-mode=VERIFY_IDENTITY\n")
+	}
 	for name, value := range map[string]string{
 		"host": host, "port": port, "user": m.mysql.User, "password": m.mysql.Passwd,
 	} {
