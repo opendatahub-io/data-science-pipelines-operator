@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -29,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -117,20 +119,25 @@ func (r *DSPAReconciler) verifyMLMDSource(ctx context.Context, dspa *dspav1.Data
 }
 
 func (r *DSPAReconciler) mlmdDeploymentUsesImage(ctx context.Context, api *appsv1.Deployment, containerName, digest string) (bool, error) {
+	pods, err := r.mlmdDeploymentImagePods(ctx, api, containerName, []string{digest})
+	return len(pods) != 0, err
+}
+
+func (r *DSPAReconciler) mlmdDeploymentImagePods(ctx context.Context, api *appsv1.Deployment, containerName string, digests []string) ([]types.UID, error) {
 	reader := r.liveReader()
 	selector, err := metav1.LabelSelectorAsSelector(api.Spec.Selector)
 	if err != nil || selector.Empty() {
-		return false, err
+		return nil, err
 	}
 	replicas := &appsv1.ReplicaSetList{}
 	if err := reader.List(ctx, replicas, client.InNamespace(api.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return false, err
+		return nil, err
 	}
 	pods := &corev1.PodList{}
 	if err := reader.List(ctx, pods, client.InNamespace(api.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return false, err
+		return nil, err
 	}
-	ready := 0
+	var ready []types.UID
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if pod.DeletionTimestamp != nil {
@@ -147,15 +154,18 @@ func (r *DSPAReconciler) mlmdDeploymentUsesImage(ctx context.Context, api *appsv
 		if !owned {
 			continue
 		}
-		if !podContainerUsesDigest(pod, containerName, digest) {
-			return false, nil
+		if !podContainerUsesDigest(pod, containerName, digests...) {
+			return nil, nil
 		}
-		ready++
+		ready = append(ready, pod.UID)
 	}
-	return ready > 0 && ready >= int(ptr.Deref(api.Spec.Replicas, 1)), nil
+	if len(ready) < int(ptr.Deref(api.Spec.Replicas, 1)) {
+		return nil, nil
+	}
+	return ready, nil
 }
 
-func podContainerUsesDigest(pod *corev1.Pod, containerName, digest string) bool {
+func podContainerUsesDigest(pod *corev1.Pod, containerName string, digests ...string) bool {
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name != containerName || !status.Ready {
 			continue
@@ -167,7 +177,7 @@ func podContainerUsesDigest(pod *corev1.Pod, containerName, digest string) bool 
 				actual = withoutScheme
 			}
 		}
-		return actual == digest
+		return slices.Contains(digests, actual)
 	}
 	return false
 }

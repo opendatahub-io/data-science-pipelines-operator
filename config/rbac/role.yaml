@@ -284,6 +284,12 @@ rules:
   - patch
   - update
 - apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs:
+  - list
+- apiGroups:
   - image.openshift.io
   resources:
   - imagestreamtags

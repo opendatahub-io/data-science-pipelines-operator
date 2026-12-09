@@ -180,14 +180,17 @@ func (r *DSPAReconciler) reconcileMLMDDrain(ctx context.Context, dspa *dspav1.Da
 	default:
 		return slow, true, nil
 	}
+	prepareDatabase := attempt.Step == mlmdPrepareDrain && attempt.ManagedDatabaseBinding != ""
 	if !mlmdIsRestoring(attempt.Step) {
-		matches, err := r.mlmdManagedDatabaseBindingMatches(ctx, dspa, attempt)
-		if err != nil {
-			return ctrl.Result{}, true, err
-		}
-		if !matches {
-			mlmdBeginRestore(next, "ManagedDatabaseBindingChanged")
-			return ctrl.Result{RequeueAfter: time.Second}, true, r.commitMLMDStatus(ctx, dspa, next)
+		if !prepareDatabase {
+			matches, err := r.mlmdManagedDatabaseBindingMatches(ctx, dspa, attempt)
+			if err != nil {
+				return ctrl.Result{}, true, err
+			}
+			if !matches {
+				mlmdBeginRestore(next, "ManagedDatabaseBindingChanged")
+				return ctrl.Result{RequeueAfter: time.Second}, true, r.commitMLMDStatus(ctx, dspa, next)
+			}
 		}
 		fingerprint, err := r.mlmdTrafficFingerprint(ctx, dspa, attempt)
 		if err != nil {
@@ -213,6 +216,21 @@ func (r *DSPAReconciler) reconcileMLMDDrain(ctx context.Context, dspa *dspav1.Da
 	}
 	if attempt.Step != dspa.Status.MLMDUpgrade.Attempt.Step {
 		return ctrl.Result{RequeueAfter: time.Second}, true, r.commitMLMDStatus(ctx, dspa, next)
+	}
+	if prepareDatabase {
+		ready, bound, err := r.prepareMLMDManagedDatabaseReadiness(ctx, dspa, attempt)
+		if err != nil {
+			return ctrl.Result{}, true, err
+		}
+		if !bound {
+			mlmdBeginRestore(next, "ManagedDatabaseBindingChanged")
+			return ctrl.Result{RequeueAfter: mlmdPollInterval}, true, r.commitMLMDStatus(ctx, dspa, next)
+		}
+		if !ready {
+			next.Reason = "PreparingManagedDatabaseReadiness"
+			next.Message = "Waiting for the verified MariaDB Deployment and Service to become ready with a TCP probe."
+			return ctrl.Result{RequeueAfter: mlmdPollInterval}, true, r.commitMLMDStatus(ctx, dspa, next)
+		}
 	}
 	if err := r.advanceMLMDDrain(ctx, dspa, next); err != nil {
 		return ctrl.Result{}, true, err

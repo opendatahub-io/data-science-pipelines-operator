@@ -10,7 +10,11 @@ import (
 
 func TestMariaDBMaintenanceSelectsQualifiedDialect(t *testing.T) {
 	require.True(t, qualifiedMariaDBVersion("5.5.5-10.11.12-MariaDB"))
-	require.False(t, qualifiedMariaDBVersion("10.5.29-MariaDB"))
+	require.True(t, qualifiedMariaDBVersion("5.5.5-10.5.2-MariaDB"))
+	require.True(t, qualifiedMariaDBVersion("10.5.29-MariaDB-log"))
+	require.False(t, qualifiedMariaDBVersion("10.5.1-MariaDB"))
+	require.False(t, qualifiedMariaDBVersion("10.5.invalid-MariaDB"))
+	require.False(t, qualifiedMariaDBVersion("10.6.1-MariaDB"))
 	require.False(t, qualifiedMariaDBVersion("10.11.12-Other"))
 	m := &maintenance{config: configuration{ServerUUID: "mariadb:" + strings.Repeat("a", 64)}, mysql: &mysql.Config{DBName: "pipelines"}}
 	table, locked := m.writerAccountCatalog()

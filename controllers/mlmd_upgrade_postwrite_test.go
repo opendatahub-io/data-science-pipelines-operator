@@ -300,6 +300,13 @@ func TestMLMDTargetImagesMatchReleaseAndOrdinaryReconcile(t *testing.T) {
 	require.Empty(t, mlmdTargetImageMismatch(dspa, attempt, profile))
 	dspa.Spec.PersistenceAgent.Image = ""
 	require.Contains(t, mlmdTargetImageMismatch(dspa, attempt, profile), "Ordinary reconciliation")
+
+	dspa.Spec.PersistenceAgent.Image = profile.config.Data["persistenceImage"]
+	attempt.ManagedDatabaseImage = "registry.example.test/mariadb-105@sha256:" + strings.Repeat("a", 64)
+	dspa.Spec.Database = &dspav1.Database{MariaDB: &dspav1.MariaDB{Deploy: true, Image: attempt.ManagedDatabaseImage}}
+	require.Empty(t, mlmdTargetImageMismatch(dspa, attempt, profile))
+	dspa.Spec.Database.MariaDB.Image = strings.Replace(attempt.ManagedDatabaseImage, "registry.example.test", "mirror.example.test", 1)
+	require.Contains(t, mlmdTargetImageMismatch(dspa, attempt, profile), "managed MariaDB image reference")
 }
 
 func TestMLMDTargetPodRequiresCurrentRevisionAndPinnedPodSpec(t *testing.T) {

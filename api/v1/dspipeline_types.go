@@ -686,6 +686,8 @@ type MLMDUpgradeAttempt struct {
 	// ManagedDatabaseBinding records the verified Service, Deployment, PVC and image.
 	ManagedDatabaseBinding string `json:"managedDatabaseBinding,omitempty"`
 	ManagedDatabaseImage   string `json:"managedDatabaseImage,omitempty"`
+	// ManagedDatabaseRuntimeDigests records the qualified platform manifests for an image index.
+	ManagedDatabaseRuntimeDigests []string `json:"managedDatabaseRuntimeDigests,omitempty"`
 
 	// FreshCandidate mirrors the status field for compatibility with older controllers.
 	FreshCandidate bool `json:"freshCandidate,omitempty"`

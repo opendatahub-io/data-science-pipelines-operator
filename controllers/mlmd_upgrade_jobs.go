@@ -60,6 +60,7 @@ const (
 
 type mlmdPreflightProfile struct {
 	managedDatabaseBinding, managedDatabaseImage  string
+	managedDatabaseRuntimeDigests                 []string
 	targetImage, address, secret                  string
 	availableBytes, sourceBytes, legacyTasksBytes uint64
 	fingerprint                                   string
@@ -115,6 +116,16 @@ func mlmdTargetImageMismatch(dspa *dspav1.DataSciencePipelinesApplication, attem
 			return fmt.Sprintf("Ordinary reconciliation must select the approved digest-pinned %s image.", operand.label)
 		}
 	}
+	if attempt.ManagedDatabaseImage != "" {
+		databaseImage := config.ResolveImage(config.MariaDBImagePath)
+		if dspa.Spec.Database != nil && dspa.Spec.Database.MariaDB != nil && dspa.Spec.Database.MariaDB.Image != "" {
+			databaseImage = dspa.Spec.Database.MariaDB.Image
+		}
+		qualified, err := name.NewDigest(attempt.ManagedDatabaseImage, name.StrictValidation)
+		if err != nil || databaseImage != qualified.Name() {
+			return "Ordinary reconciliation must retain the qualified managed MariaDB image reference."
+		}
+	}
 	return ""
 }
 
@@ -135,23 +146,18 @@ func (r *DSPAReconciler) readMLMDProfile(ctx context.Context, namespace string, 
 	if err != nil || mlmdDatabaseIdentity(dspa) == "" {
 		return nil, "", err
 	}
-	var d map[string]string
-	if profile != nil {
-		d = profile.Data
+	if profile == nil {
+		return nil, "", nil
 	}
+	d := profile.Data
+	runtimeDigests := strings.Fields(d["managedDatabaseRuntimeDigests"])
 	var databaseBinding string
 	if mlmdManagedDatabase(dspa) {
 		var reason string
-		databaseBinding, reason, err = r.mlmdManagedDatabaseBinding(ctx, dspa, d["managedDatabaseImage"])
+		databaseBinding, reason, err = r.mlmdManagedDatabaseBinding(ctx, dspa, d["managedDatabaseImage"], runtimeDigests...)
 		if err != nil || reason != "" {
-			if profile == nil && reason == mlmdManagedDatabaseUnverified {
-				reason = ""
-			}
 			return nil, reason, err
 		}
-	}
-	if profile == nil {
-		return nil, "", nil
 	}
 	spec := &mlmdPreflightProfile{targetImage: d["targetImage"], address: d["mlmdAddress"], secret: d["preflightSecret"], classify: classify}
 	if _, err := name.NewDigest(spec.targetImage, name.StrictValidation); err != nil {
@@ -172,6 +178,7 @@ func (r *DSPAReconciler) readMLMDProfile(ctx context.Context, namespace string, 
 		sourceIdentity += "/" + databaseBinding
 		spec.managedDatabaseBinding = databaseBinding
 		spec.managedDatabaseImage = d["managedDatabaseImage"]
+		spec.managedDatabaseRuntimeDigests = runtimeDigests
 	}
 	if !classify {
 		spec.availableBytes, _ = strconv.ParseUint(d["availableBytes"], 10, 64)
@@ -251,8 +258,6 @@ func (r *DSPAReconciler) reconcileMLMDPreflight(ctx context.Context, dspa *dspav
 		return ctrl.Result{}, fmt.Errorf("read MLMD preflight preparation: %w", err)
 	}
 	switch blockedReason {
-	case mlmdManagedDatabaseUpgradeRequired:
-		return block(blockedReason, "The bundled MariaDB 10.5 image requires a qualified database upgrade before MLMD preflight.")
 	case mlmdManagedDatabaseUnverified:
 		return block(blockedReason, "Verify the managed MariaDB Service, Deployment, PVC, and pinned image in the upgrade preparation profile.")
 	case mlmdSchedulerDeploymentRequired:
@@ -276,7 +281,8 @@ func (r *DSPAReconciler) reconcileMLMDPreflight(ctx context.Context, dspa *dspav
 			TargetImage: profile.targetImage, InputFingerprint: profile.fingerprint,
 			DatabaseIdentity: mlmdDatabaseIdentity(dspa), FreshCandidate: status.FreshCandidate,
 			ManagedDatabaseBinding: profile.managedDatabaseBinding, ManagedDatabaseImage: profile.managedDatabaseImage,
-			Scheduler: profile.scheduler, Job: &dspav1.MLMDUpgradeJob{Name: "mlmd-preflight-" + id},
+			ManagedDatabaseRuntimeDigests: profile.managedDatabaseRuntimeDigests,
+			Scheduler:                     profile.scheduler, Job: &dspav1.MLMDUpgradeJob{Name: "mlmd-preflight-" + id},
 		}
 		if api != nil {
 			status.Attempt.SourceAPI = &dspav1.MLMDUpgradeDeployment{

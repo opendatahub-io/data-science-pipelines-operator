@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -335,7 +336,14 @@ func verifyDatabase(ctx context.Context, db queryer, cfg *mysql.Config, server, 
 
 func qualifiedMariaDBVersion(version string) bool {
 	version = strings.TrimPrefix(version, "5.5.5-")
-	return strings.HasPrefix(version, "10.11.") && strings.Contains(strings.ToLower(version), "mariadb")
+	number, vendor, _ := strings.Cut(version, "-")
+	if !strings.Contains(strings.ToLower(vendor), "mariadb") {
+		return false
+	}
+	series, patch, _ := strings.Cut(strings.TrimPrefix(number, "10."), ".")
+	patchVersion, err := strconv.Atoi(patch)
+	return strings.HasPrefix(number, "10.") && err == nil && patchVersion >= 0 &&
+		(series == "11" || series == "5" && patchVersion >= 2)
 }
 
 func (m *maintenance) usesMariaDB() bool {

@@ -1856,6 +1856,12 @@ spec:
                         type: string
                       managedDatabaseImage:
                         type: string
+                      managedDatabaseRuntimeDigests:
+                        description: ManagedDatabaseRuntimeDigests records the qualified
+                          platform manifests for an image index.
+                        items:
+                          type: string
+                        type: array
                       postwrite:
                         description: MLMDPostwriteCheckpoint is the durable authorization
                           to write to the fenced database.
