@@ -1,8 +1,5 @@
-from typing import List
-import kfp
 from kfp import compiler
 from kfp import dsl
-from kfp import Client
 from kfp.dsl import Dataset
 from kfp.dsl import Input
 from kfp.dsl import Model
@@ -69,8 +66,7 @@ def train_model(
     from sklearn.model_selection import train_test_split
     from sklearn.neighbors import KNeighborsClassifier
 
-    from sklearn.metrics import roc_curve
-    from sklearn.model_selection import train_test_split, cross_val_predict
+    from sklearn.model_selection import cross_val_predict
     from sklearn.metrics import confusion_matrix
 
 
