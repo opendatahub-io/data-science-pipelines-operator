@@ -219,6 +219,21 @@ func TestChaos_ReconcileToleratesIntermittentErrors(t *testing.T) {
 	for _, f := range faults {
 		cfg.SetFault(f.op, f.spec)
 		cfg.Activate()
+		if f.op == sdk.OpUpdate {
+			// Prime the reconcile loop so client Updates occur (MLMD cleanup uses only Get/Delete).
+			cfg.Deactivate()
+			_, err := reconciler.Reconcile(ctx, chaosReconcileRequest(dspa))
+			require.NoError(t, err)
+			err = reconciler.Client.Get(ctx, types.NamespacedName{Name: dspa.Name, Namespace: dspa.Namespace}, dspa)
+			require.NoError(t, err)
+			if dspa.Annotations == nil {
+				dspa.Annotations = map[string]string{}
+			}
+			dspa.Annotations["chaos-test-intermittent"] = string(f.op)
+			require.NoError(t, reconciler.Client.Update(ctx, dspa))
+			cfg.SetFault(f.op, f.spec)
+			cfg.Activate()
+		}
 		result, faultErr := reconciler.Reconcile(ctx, chaosReconcileRequest(dspa))
 		faulted := faultErr != nil || result.Requeue || result.RequeueAfter > 0
 		assert.True(t, faulted, fmt.Sprintf("reconciler should error or requeue with %s fault active", f.op))

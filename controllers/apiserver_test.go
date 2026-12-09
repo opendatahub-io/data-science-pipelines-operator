@@ -355,6 +355,10 @@ func TestDeployAPIServerWithoutManagedPipelines(t *testing.T) {
 			APIServer: &dspav1.APIServer{
 				Deploy: true,
 			},
+			Database: &dspav1.Database{
+				DisableHealthCheck: false,
+				MariaDB:            &dspav1.MariaDB{Deploy: true},
+			},
 			ObjectStorage: &dspav1.ObjectStorage{
 				DisableHealthCheck: false,
 				Minio:              &dspav1.Minio{Deploy: false, Image: "someimage"},

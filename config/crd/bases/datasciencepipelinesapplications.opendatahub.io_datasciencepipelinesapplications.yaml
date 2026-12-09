@@ -1710,6 +1710,16 @@ spec:
                       url:
                         type: string
                     type: object
+                  mlmdProxy:
+                    description: MLMDProxy is always serialized. ML-Metadata is
+                      not deployed; an empty object keeps clients that read status.components.mlmdProxy.url
+                      from crashing.
+                    properties:
+                      externalUrl:
+                        type: string
+                      url:
+                        type: string
+                    type: object
                 type: object
               conditions:
                 items:

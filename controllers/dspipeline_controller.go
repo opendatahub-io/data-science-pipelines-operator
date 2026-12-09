@@ -393,6 +393,12 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		r.PublishMetrics(dspa, metricsMap)
 	}()
 
+	if err := r.cleanupMLMDResources(ctx, dspa); err != nil {
+		log.Error(err, "Failed to remove leftover ML-Metadata resources")
+		dspaStatus.SetDSPANotReady(err, config.FailingToDeploy)
+		return ctrl.Result{}, err
+	}
+
 	if !util.DSPAWithSupportedDSPVersion(dspa) {
 		err1 := fmt.Errorf("unsupported DSP version %s detected. Please manually remove "+
 			"this DSP resource and re-apply with a supported version field set", dspa.Spec.DSPVersion)
@@ -919,7 +925,11 @@ func (r *DSPAReconciler) GetComponents(ctx context.Context, dspa *dspav1.DataSci
 		apiServerComponent.ExternalUrl = apiServerExternalUrl
 	}
 
-	status := dspav1.ComponentStatus{}
+	status := dspav1.ComponentStatus{
+		// Always publish mlmdProxy (empty object). Dashboard clients dereference
+		// status.components.mlmdProxy.url and crash when the key is missing.
+		MLMDProxy: dspav1.ComponentDetailStatus{},
+	}
 	if apiServerComponent.Url != "" && apiServerComponent.ExternalUrl != "" {
 		status.APIServer = *apiServerComponent
 	}
