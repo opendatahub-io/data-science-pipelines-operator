@@ -52,6 +52,10 @@ const (
 	mlmdDSPAUIDLabel  = "datasciencepipelinesapplications.opendatahub.io/dspa-uid"
 	mlmdMaxPreflights = 4
 	mlmdPollInterval  = 10 * time.Second
+
+	mlmdPersistenceDeploymentRequired = "PersistenceDeploymentRequired"
+	mlmdSchedulerDeploymentRequired   = "SchedulerDeploymentRequired"
+	mlmdPreflightTLSRequired          = "PreflightTLSRequired"
 )
 
 type mlmdPreflightProfile struct {
@@ -63,14 +67,54 @@ type mlmdPreflightProfile struct {
 }
 
 func mlmdTargetImageMatchesRelease(image string) bool {
-	configured, err := name.NewDigest(config.ResolveImage(config.APIServerImagePath), name.StrictValidation)
-	if err != nil {
-		// Development deployments can configure a tag. The approved profile
-		// still supplies the digest used by the Job.
+	return mlmdImageMatchesRelease(image, config.ResolveImage(config.APIServerImagePath))
+}
+
+func mlmdImageMatchesRelease(image, configured string) bool {
+	if _, err := name.NewDigest(configured, name.StrictValidation); err != nil {
+		// The release-qualified profile supplies a digest even when the
+		// operator default is a development tag.
 		return true
 	}
-	approved, err := name.NewDigest(image, name.StrictValidation)
-	return err == nil && approved.DigestStr() == configured.DigestStr()
+	return mlmdSameImageDigest(image, configured)
+}
+
+func mlmdSameImageDigest(left, right string) bool {
+	a, err := name.NewDigest(left, name.StrictValidation)
+	b, otherErr := name.NewDigest(right, name.StrictValidation)
+	return err == nil && otherErr == nil && a.DigestStr() == b.DigestStr()
+}
+
+// mlmdTargetImageMismatch checks the handoff to ordinary reconciliation before
+// cutover commits. An authorized attempt continues using its pinned profile.
+func mlmdTargetImageMismatch(dspa *dspav1.DataSciencePipelinesApplication, attempt *dspav1.MLMDUpgradeAttempt, profile *mlmdCutoverProfile) string {
+	data := profile.config.Data
+	if data["targetQualification"] == "" {
+		return "The cutover profile must identify the release qualification for its target image set."
+	}
+	api := ptr.Deref(dspa.Spec.APIServer, dspav1.APIServer{})
+	persistence := ptr.Deref(dspa.Spec.PersistenceAgent, dspav1.PersistenceAgent{})
+	scheduler := ptr.Deref(dspa.Spec.ScheduledWorkflow, dspav1.ScheduledWorkflow{})
+	for _, operand := range []struct {
+		label, configPath, approved, override string
+	}{
+		{"API server", config.APIServerImagePath, attempt.TargetImage, api.Image},
+		{"persistence agent", config.PersistenceAgentImagePath, data["persistenceImage"], persistence.Image},
+		{"scheduler", config.ScheduledWorkflowImagePath, data["schedulerImage"], scheduler.Image},
+		{"driver", config.DriverImagePath, data["driverImage"], api.ArgoDriverImage},
+		{"launcher", config.LauncherImagePath, data["launcherImage"], api.ArgoLauncherImage},
+	} {
+		configured := config.ResolveImage(operand.configPath)
+		if !mlmdImageMatchesRelease(operand.approved, configured) {
+			return fmt.Sprintf("The approved %s image digest differs from the operator's release digest.", operand.label)
+		}
+		effective := operand.override
+		setStringDefault(configured, &effective)
+		if !mlmdSameImageDigest(effective, operand.approved) {
+			return fmt.Sprintf("Ordinary reconciliation must select the approved digest-pinned %s image.", operand.label)
+		}
+	}
+	return ""
 }
 
 func (r *DSPAReconciler) getMLMDPreparation(ctx context.Context, namespace string, dspa *dspav1.DataSciencePipelinesApplication) (*corev1.ConfigMap, error) {
@@ -85,21 +129,21 @@ func (r *DSPAReconciler) getMLMDPreparation(ctx context.Context, namespace strin
 	return profile, nil
 }
 
-func (r *DSPAReconciler) readMLMDProfile(ctx context.Context, namespace string, dspa *dspav1.DataSciencePipelinesApplication, api *appsv1.Deployment, classify bool) (*mlmdPreflightProfile, error) {
+func (r *DSPAReconciler) readMLMDProfile(ctx context.Context, namespace string, dspa *dspav1.DataSciencePipelinesApplication, api *appsv1.Deployment, classify bool) (result *mlmdPreflightProfile, blockedReason string, err error) {
 	profile, err := r.getMLMDPreparation(ctx, namespace, dspa)
 	if err != nil || profile == nil || mlmdDatabaseIdentity(dspa) == "" {
-		return nil, err
+		return nil, "", err
 	}
 	d := profile.Data
 	spec := &mlmdPreflightProfile{targetImage: d["targetImage"], address: d["mlmdAddress"], secret: d["preflightSecret"], classify: classify}
 	if _, err := name.NewDigest(spec.targetImage, name.StrictValidation); err != nil {
-		return nil, nil
+		return nil, "", nil
 	}
 	if !mlmdTargetImageMatchesRelease(spec.targetImage) {
-		return nil, nil
+		return nil, "", nil
 	}
 	if len(validation.IsDNS1123Subdomain(spec.secret)) != 0 {
-		return nil, nil
+		return nil, "", nil
 	}
 	db := dspa.Spec.Database.ExternalDB
 	var sourceIdentity string
@@ -110,19 +154,22 @@ func (r *DSPAReconciler) readMLMDProfile(ctx context.Context, namespace string, 
 		spec.availableBytes, _ = strconv.ParseUint(d["availableBytes"], 10, 64)
 		spec.sourceBytes, _ = strconv.ParseUint(d["mlmdDatabaseBytes"], 10, 64)
 		if spec.availableBytes == 0 || spec.sourceBytes == 0 {
-			return nil, nil
+			return nil, "", nil
 		}
 		source, err := r.verifyMLMDSource(ctx, dspa, api, d["sourceImage"], d["sourceImageDigest"], spec.address)
 		if err != nil || source == "" {
-			return nil, err
+			return nil, "", err
 		}
 		scheduler := &appsv1.Deployment{}
 		key := client.ObjectKey{Namespace: dspa.Namespace, Name: scheduledWorkflowDefaultResourceNamePrefix + dspa.Name}
 		if err := r.liveReader().Get(ctx, key, scheduler); err != nil {
-			return nil, client.IgnoreNotFound(err)
+			if apierrs.IsNotFound(err) {
+				return nil, mlmdSchedulerDeploymentRequired, nil
+			}
+			return nil, "", err
 		}
 		if !ownedByThisDSPA(scheduler, dspa) {
-			return nil, nil
+			return nil, mlmdSchedulerDeploymentRequired, nil
 		}
 		spec.scheduler = &dspav1.MLMDUpgradeDeployment{
 			Name: scheduler.Name, UID: string(scheduler.UID), Replicas: ptr.Deref(scheduler.Spec.Replicas, 1),
@@ -131,32 +178,59 @@ func (r *DSPAReconciler) readMLMDProfile(ctx context.Context, namespace string, 
 	}
 	secret := &corev1.Secret{}
 	if err := r.liveReader().Get(ctx, client.ObjectKey{Namespace: namespace, Name: spec.secret}, secret); err != nil {
-		return nil, client.IgnoreNotFound(err)
+		return nil, "", client.IgnoreNotFound(err)
 	}
 	dsn, err := mysql.ParseDSN(strings.TrimSpace(string(secret.Data["mysql-dsn"])))
 	if err != nil || dsn.Net != "tcp" || dsn.Addr != net.JoinHostPort(db.Host, db.Port) || dsn.DBName != db.DBName {
-		return nil, nil
+		return nil, "", nil
+	}
+	if dsn.TLS == nil || dsn.TLS.InsecureSkipVerify || dsn.TLS.ServerName == "" || dsn.AllowFallbackToPlaintext {
+		return nil, mlmdPreflightTLSRequired, nil
 	}
 	spec.customCA = len(secret.Data["ca.crt"]) > 0
 	spec.headers = !classify && len(secret.Data["mlmd-headers"]) > 0
 	spec.fingerprint = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%s/%s/%s/%s/%d/%t",
 		profile.UID, profile.ResourceVersion, secret.UID, secret.ResourceVersion, sourceIdentity, dspa.UID, dspa.Generation, classify))))
-	return spec, nil
+	return spec, "", nil
 }
 
-func (r *DSPAReconciler) reconcileMLMDPreflight(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, api *appsv1.Deployment, classify, freshCandidate bool, status *dspav1.MLMDUpgradeStatus) (ctrl.Result, error) {
+func mlmdManagedRuntimeRequirement(dspa *dspav1.DataSciencePipelinesApplication) (reason, message string) {
+	if dspa.Spec.ScheduledWorkflow != nil && !dspa.Spec.ScheduledWorkflow.Deploy {
+		return mlmdSchedulerDeploymentRequired, "MLMD cutover requires scheduledWorkflow.deploy to be enabled."
+	}
+	if dspa.Spec.PersistenceAgent != nil && !dspa.Spec.PersistenceAgent.Deploy {
+		return mlmdPersistenceDeploymentRequired, "MLMD cutover requires persistenceAgent.deploy to be enabled."
+	}
+	return "", ""
+}
+
+func (r *DSPAReconciler) reconcileMLMDPreflight(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, api *appsv1.Deployment, classify bool, status *dspav1.MLMDUpgradeStatus) (ctrl.Result, error) {
+	slow := ctrl.Result{RequeueAfter: mlmdHeldRequeue}
+	block := func(reason, message string) (ctrl.Result, error) {
+		status.Phase = dspav1.MLMDUpgradePreflightBlocked
+		status.Reason = reason
+		status.Message = message
+		status.Attempt = nil
+		return slow, nil
+	}
+	if !classify {
+		if reason, message := mlmdManagedRuntimeRequirement(dspa); reason != "" {
+			return block(reason, message)
+		}
+	}
 	namespace := os.Getenv("DSPO_NAMESPACE")
-	profile, err := r.readMLMDProfile(ctx, namespace, dspa, api, classify)
+	profile, blockedReason, err := r.readMLMDProfile(ctx, namespace, dspa, api, classify)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("read MLMD preflight preparation: %w", err)
 	}
-	slow := ctrl.Result{RequeueAfter: mlmdHeldRequeue}
+	switch blockedReason {
+	case mlmdSchedulerDeploymentRequired:
+		return block(blockedReason, "MLMD cutover requires an existing scheduler Deployment owned by this DSPA.")
+	case mlmdPreflightTLSRequired:
+		return block(blockedReason, "The preflight MySQL DSN must verify the server certificate and hostname. Set tls=true and disable plaintext fallback.")
+	}
 	if profile == nil {
-		status.Phase = dspav1.MLMDUpgradePreflightBlocked
-		status.Reason = "PreflightProfileUnavailable"
-		status.Message = "The external MySQL preflight profile or live source identity could not be verified."
-		status.Attempt = nil
-		return slow, nil
+		return block("PreflightProfileUnavailable", "The external MySQL preflight profile or live source identity could not be verified.")
 	}
 	poll := ctrl.Result{RequeueAfter: mlmdPollInterval}
 	attempt := status.Attempt
@@ -169,7 +243,7 @@ func (r *DSPAReconciler) reconcileMLMDPreflight(ctx context.Context, dspa *dspav
 		status.Attempt = &dspav1.MLMDUpgradeAttempt{
 			ID: id, DSPAUID: string(dspa.UID), Step: step,
 			TargetImage: profile.targetImage, InputFingerprint: profile.fingerprint,
-			DatabaseIdentity: mlmdDatabaseIdentity(dspa), FreshCandidate: freshCandidate,
+			DatabaseIdentity: mlmdDatabaseIdentity(dspa), FreshCandidate: status.FreshCandidate,
 			Scheduler: profile.scheduler, Job: &dspav1.MLMDUpgradeJob{Name: "mlmd-preflight-" + id},
 		}
 		if api != nil {
@@ -218,7 +292,8 @@ func (r *DSPAReconciler) reconcileMLMDPreflight(ctx context.Context, dspa *dspav
 				return ctrl.Result{}, err
 			}
 			if classify {
-				if result.Status == "classified" && (result.Schema == "native" || result.Schema == "fresh" && freshCandidate) {
+				if result.Status == "classified" && (result.Schema == "native" || result.Schema == "fresh" && status.FreshCandidate) {
+					status.FreshCandidate, attempt.FreshCandidate = false, false
 					status.Phase = dspav1.MLMDUpgradeComplete
 					status.Reason = "NativeSchemaConfirmed"
 					status.Message = "The database schema does not require MLMD migration."
@@ -385,7 +460,7 @@ func (r *DSPAReconciler) stopMLMDReadChecks(ctx context.Context, dspa *dspav1.Da
 			continue
 		}
 		switch job.Labels[config.MLMDCheckLabel] {
-		case "preflight", "schedule-inventory", "drain-check", "validate-drain", "source":
+		case "preflight", mlmdBackupReadiness, "schedule-inventory", "drain-check", "validate-drain", "source":
 			pending = true
 			if job.DeletionTimestamp == nil {
 				uid := job.UID

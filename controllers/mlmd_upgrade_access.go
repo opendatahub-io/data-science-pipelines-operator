@@ -254,12 +254,15 @@ func (r *DSPAReconciler) patchMLMDLegacyRole(ctx context.Context, role *rbacv1.R
 // Check the named KFP API permission for subjects from standard project
 // bindings. Workflows and schedules are checked separately at admission.
 func (r *DSPAReconciler) mlmdDenyProjectSubmissions(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication) (bool, error) {
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	subjects, err := r.mlmdWriteSubjects(ctx, dspa)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("list project subjects for the MLMD API write check: %w", err)
 	}
+	totalReviews := len(subjects) * len(dspAPIWriteVerbs)
+	completedReviews := 0
 	for _, subject := range subjects {
 		spec := authorizationv1.SubjectAccessReviewSpec{
 			Groups: []string{"system:authenticated"},
@@ -284,12 +287,15 @@ func (r *DSPAReconciler) mlmdDenyProjectSubmissions(ctx context.Context, dspa *d
 			sar := &authorizationv1.SubjectAccessReview{Spec: *spec.DeepCopy()}
 			sar.Spec.ResourceAttributes.Verb = verb
 			if err := r.Create(ctx, sar); err != nil {
-				return false, err
+				return false, fmt.Errorf("check project API write denial after %d of %d SubjectAccessReviews: %w", completedReviews, totalReviews, err)
 			}
+			completedReviews++
 			if sar.Status.Allowed || sar.Status.EvaluationError != "" {
 				return false, nil
 			}
 		}
 	}
+	r.Log.V(1).Info("Verified MLMD project API write denial", "namespace", dspa.Namespace, "dspa", dspa.Name,
+		"subjects", len(subjects), "reviews", completedReviews, "duration", time.Since(started))
 	return true, nil
 }

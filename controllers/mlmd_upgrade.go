@@ -31,7 +31,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -107,9 +109,33 @@ func (r *DSPAReconciler) legacyMLMDInstall(ctx context.Context, dspa *dspav1.Dat
 	return api, ownedByThisDSPA(metadata, dspa), nil
 }
 
+func (r *DSPAReconciler) hasActiveMLMDReplicaSet(ctx context.Context, api *appsv1.Deployment) (bool, error) {
+	selector, err := metav1.LabelSelectorAsSelector(api.Spec.Selector)
+	if err != nil {
+		return false, fmt.Errorf("inspect live DSPA API Deployment selector: %w", err)
+	}
+	replicaSets := &appsv1.ReplicaSetList{}
+	if err := r.liveReader().List(ctx, replicaSets, client.InNamespace(api.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return false, fmt.Errorf("inspect live DSPA API ReplicaSets: %w", err)
+	}
+	for i := range replicaSets.Items {
+		replicaSet := &replicaSets.Items[i]
+		if metav1.IsControlledBy(replicaSet, api) &&
+			(ptr.Deref(replicaSet.Spec.Replicas, 1) > 0 || replicaSet.Status.Replicas > 0) &&
+			apiContainersUseMLMD(replicaSet.Spec.Template.Spec.Containers) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func apiDeploymentUsesMLMD(deployment *appsv1.Deployment) bool {
-	for _, container := range deployment.Spec.Template.Spec.Containers {
-		if container.Name != "ds-pipeline-api-server" {
+	return apiContainersUseMLMD(deployment.Spec.Template.Spec.Containers)
+}
+
+func apiContainersUseMLMD(containers []corev1.Container) bool {
+	for _, container := range containers {
+		if container.Name != mlmdAPIContainer {
 			continue
 		}
 		for _, env := range container.Env {
@@ -172,19 +198,27 @@ func (r *DSPAReconciler) reconcileMLMDUpgrade(ctx context.Context, dspa *dspav1.
 		return ctrl.Result{}, true, err
 	}
 	liveLegacy := api != nil && apiDeploymentUsesMLMD(api)
+	var mixedRollout bool
+	if api != nil && ownedByThisDSPA(api, dspa) && !liveLegacy {
+		mixedRollout, err = r.hasActiveMLMDReplicaSet(ctx, api)
+		if err != nil {
+			return ctrl.Result{}, true, err
+		}
+	}
 	identity := mlmdDatabaseIdentity(dspa)
-	if completed && !liveLegacy && (api == nil || ownedByThisDSPA(api, dspa)) &&
+	previouslyServed := dspaPreviouslyServed(dspa)
+	if completed && !liveLegacy && !mixedRollout && (api == nil || ownedByThisDSPA(api, dspa)) &&
 		current.Attempt != nil && identity != "" && current.Attempt.DatabaseIdentity == identity {
 		return ctrl.Result{}, false, nil
 	}
 	if completed && current.Attempt != nil && current.Attempt.Postwrite != nil {
 		return requeue, true, fmt.Errorf("the completed MLMD cutover database or API ownership changed")
 	}
-	if current == nil && !legacy {
+	if current == nil && !legacy && !mixedRollout {
 		if identity == "" {
 			return ctrl.Result{}, false, nil
 		}
-		if api != nil || !dspaPreviouslyServed(dspa) {
+		if api != nil || !previouslyServed {
 			preparation, err := r.getMLMDPreparation(ctx, os.Getenv("DSPO_NAMESPACE"), dspa)
 			if err != nil {
 				return ctrl.Result{}, true, err
@@ -200,11 +234,24 @@ func (r *DSPAReconciler) reconcileMLMDUpgrade(ctx context.Context, dspa *dspav1.
 		Message:          "Checking the existing installation before applying target operands.",
 		LegacyAPIServing: liveLegacy && ownedByThisDSPA(api, dspa) && legacyAPIAvailable(api),
 	}
+	freshCandidate := current == nil
 	if current != nil {
 		next.Attempt = current.Attempt.DeepCopy()
 		next.FailedPrewriteProfileUID = current.FailedPrewriteProfileUID
+		freshCandidate = current.FreshCandidate ||
+			(next.Attempt != nil && next.Attempt.DSPAUID == string(dspa.UID) &&
+				next.Attempt.Step == mlmdClassifyStep && next.Attempt.FreshCandidate)
+	}
+	next.FreshCandidate = freshCandidate && !completed && api == nil && !legacy && !previouslyServed
+	if next.Attempt != nil {
+		next.Attempt.FreshCandidate = next.FreshCandidate
 	}
 	switch {
+	case mixedRollout:
+		next.Phase = dspav1.MLMDUpgradePreflightBlocked
+		next.Reason = "SourceIdentityUnknown"
+		next.Message = "An active API ReplicaSet still uses MLMD. Restore the verified legacy API Deployment before retrying preflight."
+		next.Attempt = nil
 	case dspa.Labels[mlmdDeferLabel] == "true":
 		next.Phase = dspav1.MLMDUpgradeDeferred
 		next.Reason = "DeferredByLabel"
@@ -217,9 +264,7 @@ func (r *DSPAReconciler) reconcileMLMDUpgrade(ctx context.Context, dspa *dspav1.
 		next.Reason = "SourceIdentityUnknown"
 		next.Message = "The legacy API Deployment could not be verified."
 	default:
-		freshCandidate := api == nil && !legacy && !dspaPreviouslyServed(dspa) &&
-			(current == nil || (current.Attempt != nil && current.Attempt.FreshCandidate))
-		requeue, err = r.reconcileMLMDPreflight(ctx, dspa, api, !liveLegacy, freshCandidate, next)
+		requeue, err = r.reconcileMLMDPreflight(ctx, dspa, api, !liveLegacy, next)
 		if err != nil {
 			return ctrl.Result{}, true, err
 		}

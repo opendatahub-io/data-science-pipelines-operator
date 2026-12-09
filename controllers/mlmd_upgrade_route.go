@@ -18,11 +18,15 @@ package controllers
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
+	"strings"
 	"time"
 
 	dspav1 "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
@@ -140,7 +144,58 @@ func (r *DSPAReconciler) ensureMLMDResponder(ctx context.Context, dspa *dspav1.D
 	return legacyAPIAvailable(deployment), nil
 }
 
-func readMLMDRouteResponse(ctx context.Context, host string) (int, string, error) {
+func (r *DSPAReconciler) routeMLMDMaintenance(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, route *routev1.Route, snapshot mlmdDrainSnapshot) error {
+	// An already-switched Route must be checked for maintenance on retry.
+	if string(route.UID) == snapshot.RouteUID && route.Spec.Host == snapshot.Host &&
+		equality.Semantic.DeepEqual(mlmdRouteCurrentBackend(route), snapshot.Original) {
+		if err := r.probeMLMDLegacyRoute(ctx, dspa, snapshot.Host); err != nil {
+			return fmt.Errorf("verify legacy Route before switching to maintenance: %w", err)
+		}
+	}
+	if err := r.patchMLMDRouteBackend(ctx, route, snapshot.RouteUID, snapshot.Host, snapshot.Original, mlmdMaintenanceBackend(dspa)); err != nil {
+		return err
+	}
+	code, body, err := r.readMLMDRouteResponse(ctx, dspa, snapshot.Host)
+	if err != nil {
+		return fmt.Errorf("verify maintenance Route: %w", err)
+	}
+	if code != http.StatusServiceUnavailable || body != mlmdMaintenanceBody {
+		return fmt.Errorf("Route has not returned the expected maintenance response (HTTP %d)", code)
+	}
+	return nil
+}
+
+func (r *DSPAReconciler) mlmdRouteTrustRoots(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication) (*x509.CertPool, error) {
+	namespace := os.Getenv("DSPO_NAMESPACE")
+	if namespace == "" || namespace == dspa.Namespace {
+		return nil, nil
+	}
+	bundle := &corev1.ConfigMap{}
+	key := client.ObjectKey{Namespace: namespace, Name: config.GlobalODHCaBundleConfigMapName}
+	if err := r.liveReader().Get(ctx, key, bundle); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	var roots *x509.CertPool
+	for _, name := range []string{config.GlobalODHCaBundleConfigMapSystemBundleKey, "odh-ca-bundle.crt"} {
+		pem := strings.TrimSpace(bundle.Data[name])
+		if pem == "" {
+			continue
+		}
+		if roots == nil {
+			var err error
+			roots, err = x509.SystemCertPool()
+			if err != nil {
+				return nil, fmt.Errorf("load system Route trust: %w", err)
+			}
+		}
+		if !roots.AppendCertsFromPEM([]byte(pem)) {
+			return nil, fmt.Errorf("invalid Route trust bundle in %s key %q", key, name)
+		}
+	}
+	return roots, nil
+}
+
+func (r *DSPAReconciler) readMLMDRouteResponse(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, host string) (int, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, (&url.URL{Scheme: "https", Host: host, Path: "/apis/v2beta1/runs"}).String(), nil)
 	if err != nil {
 		return 0, "", err
@@ -148,6 +203,16 @@ func readMLMDRouteResponse(ctx context.Context, host string) (int, string, error
 	web := &http.Client{
 		Timeout:       3 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	roots, err := r.mlmdRouteTrustRoots(ctx, dspa)
+	if err != nil {
+		return 0, "", err
+	}
+	if roots != nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+		web.Transport = transport
+		defer transport.CloseIdleConnections()
 	}
 	response, err := web.Do(req)
 	if err != nil {
@@ -161,23 +226,15 @@ func readMLMDRouteResponse(ctx context.Context, host string) (int, string, error
 	return response.StatusCode, string(data), nil
 }
 
-func probeMLMDRoute(ctx context.Context, host string) (bool, error) {
-	code, body, err := readMLMDRouteResponse(ctx, host)
-	if err != nil {
-		return false, nil // Router endpoint or serving trust can still be converging.
-	}
-	return code == http.StatusServiceUnavailable && body == mlmdMaintenanceBody, nil
-}
-
-func probeMLMDLegacyRoute(ctx context.Context, host string) error {
-	code, _, err := readMLMDRouteResponse(ctx, host)
+func (r *DSPAReconciler) probeMLMDLegacyRoute(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, host string) error {
+	code, _, err := r.readMLMDRouteResponse(ctx, dspa, host)
 	if err != nil {
 		return err
 	}
 	if code == http.StatusOK || code == http.StatusUnauthorized || code == http.StatusForbidden {
 		return nil
 	}
-	return fmt.Errorf("legacy Route has not resumed serving")
+	return fmt.Errorf("legacy Route is not serving the expected API (HTTP %d)", code)
 }
 
 func (r *DSPAReconciler) removeMLMDResponder(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication) error {

@@ -30,7 +30,9 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -186,6 +188,161 @@ func TestMLMDUpgradeHoldsLegacyBeforeApplyingOperands(t *testing.T) {
 	assert.Equal(t, api.Spec, live.Spec)
 }
 
+func TestMLMDUpgradeHoldsMixedAPIRollout(t *testing.T) {
+	for _, scenario := range []struct {
+		name     string
+		desired  int32
+		actual   int32
+		foreign  bool
+		wantHold bool
+	}{
+		{name: "active legacy revision", desired: 1, actual: 1, wantHold: true},
+		{name: "legacy revision still scaled up", desired: 1, wantHold: true},
+		{name: "legacy replica still running after scale-down", actual: 1, wantHold: true},
+		{name: "inactive legacy revision"},
+		{name: "legacy revision owned by another deployment", desired: 1, actual: 1, foreign: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := t.Context()
+			r := NewFakeController()
+			dspa, api := legacyMLMDTestDSPA()
+			legacyTemplate := api.Spec.Template.DeepCopy()
+			api.Spec.Template.Spec.Containers[0].Image = "registry.example.test/kfp:target"
+			api.Spec.Template.Spec.Containers[0].Env = nil
+
+			owner := metav1.NewControllerRef(api, appsv1.SchemeGroupVersion.WithKind("Deployment"))
+			if scenario.foreign {
+				owner.UID = "foreign-deployment"
+			}
+			replicaSet := &appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: api.Name + "-legacy", Namespace: api.Namespace,
+					Labels:          api.Spec.Selector.MatchLabels,
+					OwnerReferences: []metav1.OwnerReference{*owner},
+				},
+				Spec: appsv1.ReplicaSetSpec{
+					Replicas: ptr.To(scenario.desired),
+					Template: *legacyTemplate,
+				},
+				Status: appsv1.ReplicaSetStatus{Replicas: scenario.actual},
+			}
+			require.NoError(t, r.Create(ctx, dspa))
+			require.NoError(t, r.Create(ctx, api))
+			require.NoError(t, r.Create(ctx, replicaSet))
+			require.NoError(t, r.Status().Update(ctx, replicaSet))
+
+			key := client.ObjectKeyFromObject(dspa)
+			if !scenario.wantHold {
+				_, held, err := r.reconcileMLMDUpgrade(ctx, dspa)
+				require.NoError(t, err)
+				require.False(t, held)
+				require.NoError(t, r.Get(ctx, key, dspa))
+				require.Nil(t, dspa.Status.MLMDUpgrade)
+				return
+			}
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, key, dspa))
+			liveAPI := &appsv1.Deployment{}
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(api), liveAPI))
+			assert.Equal(t, api.Spec, liveAPI.Spec)
+			require.NotNil(t, dspa.Status.MLMDUpgrade)
+			assert.Equal(t, dspav1.MLMDUpgradePreflightBlocked, dspa.Status.MLMDUpgrade.Phase)
+			assert.Equal(t, "SourceIdentityUnknown", dspa.Status.MLMDUpgrade.Reason)
+			assert.Nil(t, dspa.Status.MLMDUpgrade.Attempt)
+			assert.False(t, dspa.Status.MLMDUpgrade.MaintenanceActive)
+		})
+	}
+}
+
+func TestUnsupportedDSPAStartsNoMLMDWork(t *testing.T) {
+	t.Setenv("DSPO_NAMESPACE", "operator")
+	for _, stage := range []string{"seed", "enforce"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			r := NewFakeController()
+			dspa, api := legacyMLMDTestDSPA()
+			dspa.Spec.DSPVersion = "unsupported"
+			require.NoError(t, r.Create(ctx, dspa))
+			require.NoError(t, r.Create(ctx, api))
+			require.NoError(t, r.Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: mlmdRBACReleaseConfig, Namespace: "operator"},
+				Data:       map[string]string{"stage": stage},
+			}))
+			require.NoError(t, r.Create(ctx, &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "project-edit", Namespace: dspa.Namespace},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "edit"},
+				Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: rbacv1.UserKind, Name: "editor"}},
+			}))
+
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dspa)}
+			_, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, req.NamespacedName, dspa))
+			condition := apimeta.FindStatusCondition(dspa.Status.Conditions, config.CrReady)
+			require.NotNil(t, condition)
+			assert.Equal(t, config.UnsupportedVersion, condition.Reason)
+			assert.Nil(t, apimeta.FindStatusCondition(dspa.Status.Conditions, mlmdWriteGrantSeeded))
+			assert.Nil(t, dspa.Status.MLMDUpgrade)
+			assert.NotContains(t, dspa.Finalizers, finalizerName)
+			grant := client.ObjectKey{Namespace: dspa.Namespace, Name: "ds-pipeline-api-write-" + dspa.Name}
+			assert.True(t, apierrs.IsNotFound(r.Get(ctx, grant, &rbacv1.Role{})))
+			assert.True(t, apierrs.IsNotFound(r.Get(ctx, grant, &rbacv1.RoleBinding{})))
+		})
+	}
+}
+
+func TestUnsupportedDSPAPreservesActiveMLMDCutover(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		phase      dspav1.MLMDUpgradePhase
+		step       string
+		postwrite  *dspav1.MLMDPostwriteCheckpoint
+		wantStep   string
+		wantReason string
+	}{
+		{
+			name: "reversible drain can enter restoration", phase: dspav1.MLMDUpgradeDraining,
+			step: mlmdRouteDrain, wantStep: mlmdRestoreDrain, wantReason: "DeferredByLabel",
+		},
+		{
+			name: "authorized attempt retains its recovery hold", phase: dspav1.MLMDUpgradeMigrating,
+			step: mlmdMigrating, wantStep: mlmdMigrating, wantReason: "CutoverRecoveryRequired",
+			postwrite: &dspav1.MLMDPostwriteCheckpoint{AuthorizedAt: metav1.Now(), Generation: 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			r := NewFakeController()
+			dspa, _ := legacyMLMDTestDSPA()
+			dspa.Spec.DSPVersion = "unsupported"
+			dspa.Generation = 2
+			dspa.Labels = map[string]string{mlmdDeferLabel: "true"}
+			dspa.Finalizers = []string{finalizerName}
+			dspa.Status.MLMDUpgrade = &dspav1.MLMDUpgradeStatus{
+				Phase: tc.phase, MaintenanceActive: true,
+				Attempt: &dspav1.MLMDUpgradeAttempt{
+					DSPAUID: string(dspa.UID), Step: tc.step, Drain: &dspav1.MLMDDrainCheckpoint{},
+					SourceAPI: &dspav1.MLMDUpgradeDeployment{}, Scheduler: &dspav1.MLMDUpgradeDeployment{},
+					Postwrite: tc.postwrite,
+				},
+			}
+			require.NoError(t, r.Create(ctx, dspa))
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dspa)}
+			_, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, req.NamespacedName, dspa))
+			status := dspa.Status.MLMDUpgrade
+			require.NotNil(t, status.Attempt)
+			assert.Equal(t, tc.wantReason, status.Reason)
+			assert.Equal(t, tc.wantStep, status.Attempt.Step)
+			assert.True(t, status.MaintenanceActive)
+			assert.Equal(t, tc.postwrite != nil, status.Attempt.Postwrite != nil)
+			assert.Contains(t, dspa.Finalizers, finalizerName)
+		})
+	}
+}
+
 func prepareMLMDProfile(t *testing.T, r *DSPAReconciler, api *appsv1.Deployment) {
 	t.Helper()
 	ctx := t.Context()
@@ -296,6 +453,131 @@ func TestMLMDPreflightCommitsAndAdoptsOneJob(t *testing.T) {
 	assert.Equal(t, jobName, dspa.Status.MLMDUpgrade.Attempt.Job.Name)
 }
 
+func TestMLMDPreflightRequiresVerifiedMySQLTLS(t *testing.T) {
+	t.Setenv("DSPO_NAMESPACE", "operator")
+	for _, mode := range []struct {
+		name, step string
+	}{
+		{name: "classify", step: mlmdClassifyStep},
+		{name: "legacy source", step: mlmdPreflightStep},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			ctx := t.Context()
+			r := NewFakeController()
+			dspa, api := legacyMLMDTestDSPA()
+			dspa.Spec.Database = &dspav1.Database{ExternalDB: &dspav1.ExternalDB{Host: "mysql.example.test", Port: "3306", DBName: "pipelines"}}
+			require.NoError(t, r.Create(ctx, dspa))
+			prepareMLMDProfile(t, r, api)
+			if mode.step == mlmdPreflightStep {
+				prepareMLMDLegacyOperands(t, r, dspa, api)
+			}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dspa)}
+			reconcile := func() {
+				t.Helper()
+				_, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, r.Get(ctx, req.NamespacedName, dspa))
+			}
+			secret := &corev1.Secret{}
+			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: "operator", Name: "mysql-readonly"}, secret))
+			const datasource = "reader:preflight-fixture-password@tcp(mysql.example.test:3306)/pipelines"
+			for _, options := range []string{"", "?tls=false", "?tls=preferred", "?tls=skip-verify", "?tls=true&allowFallbackToPlaintext=true"} {
+				secret.Data["mysql-dsn"] = []byte(datasource + options)
+				require.NoError(t, r.Update(ctx, secret))
+				reconcile()
+				status := dspa.Status.MLMDUpgrade
+				require.NotNil(t, status)
+				assert.Equal(t, dspav1.MLMDUpgradePreflightBlocked, status.Phase, "%q", options)
+				assert.Equal(t, "PreflightTLSRequired", status.Reason, "%q", options)
+				assert.NotContains(t, status.Message, "preflight-fixture-password")
+				assert.Nil(t, status.Attempt, "%q", options)
+			}
+			jobs := &batchv1.JobList{}
+			require.NoError(t, r.List(ctx, jobs, client.InNamespace("operator")))
+			require.Empty(t, jobs.Items)
+
+			secret.Data["mysql-dsn"] = []byte(datasource + "?tls=true")
+			secret.Data["ca.crt"] = []byte("test-mysql-ca")
+			require.NoError(t, r.Update(ctx, secret))
+			reconcile()
+			attempt := dspa.Status.MLMDUpgrade.Attempt
+			require.NotNil(t, attempt)
+			require.Equal(t, mode.step, attempt.Step)
+			reconcile()
+			job := &batchv1.Job{}
+			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: "operator", Name: attempt.Job.Name}, job))
+			pod := job.Spec.Template.Spec
+			assert.Contains(t, pod.Containers[0].Env, corev1.EnvVar{Name: "SSL_CERT_FILE", Value: "/credentials/ca.crt"})
+			require.NotNil(t, pod.Volumes[0].Secret)
+			assert.Contains(t, pod.Volumes[0].Secret.Items, corev1.KeyToPath{Key: "ca.crt", Path: "ca.crt"})
+		})
+	}
+}
+
+func TestMLMDLegacyPreflightRequiresManagedRuntime(t *testing.T) {
+	t.Setenv("DSPO_NAMESPACE", "operator")
+	for _, tc := range []struct {
+		name              string
+		missingScheduler  bool
+		deployScheduler   bool
+		deployPersistence bool
+		reason, message   string
+	}{
+		{name: "missing source scheduler", missingScheduler: true, deployScheduler: true, deployPersistence: true,
+			reason: mlmdSchedulerDeploymentRequired, message: "requires an existing scheduler Deployment"},
+		{name: "target scheduler disabled", deployPersistence: true,
+			reason: mlmdSchedulerDeploymentRequired, message: "requires scheduledWorkflow.deploy to be enabled"},
+		{name: "target persistence disabled", deployScheduler: true,
+			reason: mlmdPersistenceDeploymentRequired, message: "requires persistenceAgent.deploy to be enabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			r := NewFakeController()
+			dspa, api := legacyMLMDTestDSPA()
+			dspa.Spec.Database = &dspav1.Database{ExternalDB: &dspav1.ExternalDB{Host: "mysql.example.test", Port: "3306", DBName: "pipelines"}}
+			dspa.Spec.ScheduledWorkflow = &dspav1.ScheduledWorkflow{Deploy: tc.deployScheduler}
+			dspa.Spec.PersistenceAgent = &dspav1.PersistenceAgent{Deploy: tc.deployPersistence}
+			require.NoError(t, r.Create(ctx, dspa))
+			prepareMLMDProfile(t, r, api)
+			prepareMLMDLegacyOperands(t, r, dspa, api)
+			key := client.ObjectKey{Namespace: dspa.Namespace, Name: scheduledWorkflowDefaultResourceNamePrefix + dspa.Name}
+			scheduler := &appsv1.Deployment{}
+			require.NoError(t, r.Get(ctx, key, scheduler))
+			if tc.missingScheduler {
+				require.NoError(t, r.Delete(ctx, scheduler))
+			}
+
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dspa)}
+			_, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, req.NamespacedName, dspa))
+			status := dspa.Status.MLMDUpgrade
+			assert.Equal(t, dspav1.MLMDUpgradePreflightBlocked, status.Phase)
+			assert.Equal(t, tc.reason, status.Reason)
+			assert.Contains(t, status.Message, tc.message)
+			assert.True(t, status.LegacyAPIServing)
+			assert.Nil(t, status.Attempt)
+
+			if tc.missingScheduler {
+				scheduler.ResourceVersion = ""
+				require.NoError(t, r.Create(ctx, scheduler))
+			} else {
+				dspa.Spec.ScheduledWorkflow.Deploy = true
+				dspa.Spec.PersistenceAgent.Deploy = true
+				require.NoError(t, r.Update(ctx, dspa))
+			}
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, req.NamespacedName, dspa))
+			attempt := dspa.Status.MLMDUpgrade.Attempt
+			require.NotNil(t, attempt)
+			require.NotNil(t, attempt.Scheduler)
+			assert.Equal(t, mlmdPreflightStep, attempt.Step)
+			assert.Equal(t, int32(0), attempt.Scheduler.Replicas)
+		})
+	}
+}
+
 func finishMLMDTestJob(t *testing.T, r *DSPAReconciler, job *batchv1.Job, result string) {
 	t.Helper()
 	ctx := t.Context()
@@ -364,6 +646,7 @@ func TestMLMDMissingAPIRequiresSchemaEvidence(t *testing.T) {
 			r := NewFakeController()
 			dspa, api := legacyMLMDTestDSPA()
 			dspa.Status.Components.APIServer.Url = "https://legacy.example.test"
+			dspa.Spec.ScheduledWorkflow = &dspav1.ScheduledWorkflow{Deploy: false}
 			dspa.Spec.Database = &dspav1.Database{ExternalDB: &dspav1.ExternalDB{Host: "mysql.example.test", Port: "3306", DBName: "pipelines"}}
 			ctx := t.Context()
 			require.NoError(t, r.Create(ctx, dspa))
@@ -410,6 +693,110 @@ func TestMLMDCompletedStatusCannotAuthorizeDifferentDatabase(t *testing.T) {
 	_, held, err := r.reconcileMLMDUpgrade(t.Context(), dspa)
 	require.NoError(t, err)
 	assert.True(t, held)
+}
+
+func TestMLMDFreshPreflightRecoversAfterProfileCorrectionAndJobExpiry(t *testing.T) {
+	t.Setenv("DSPO_NAMESPACE", "operator")
+	r := NewFakeController()
+	dspa, api := legacyMLMDTestDSPA()
+	dspa.Spec.Database = &dspav1.Database{ExternalDB: &dspav1.ExternalDB{Host: "mysql.example.test", Port: "3306", DBName: "pipelines"}}
+	ctx := t.Context()
+	require.NoError(t, r.Create(ctx, dspa))
+	prepareMLMDProfile(t, r, api)
+	secret := &corev1.Secret{}
+	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: "operator", Name: "mysql-readonly"}, secret))
+	validDSN := secret.Data["mysql-dsn"]
+	secret.Data["mysql-dsn"] = []byte("invalid DSN")
+	require.NoError(t, r.Update(ctx, secret))
+
+	step := func() bool {
+		t.Helper()
+		_, held, err := r.reconcileMLMDUpgrade(ctx, dspa)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dspa), dspa))
+		return held
+	}
+	require.True(t, step())
+	require.Equal(t, "PreflightProfileUnavailable", dspa.Status.MLMDUpgrade.Reason)
+	require.Nil(t, dspa.Status.MLMDUpgrade.Attempt)
+	require.True(t, dspa.Status.MLMDUpgrade.FreshCandidate)
+
+	secret.Data["mysql-dsn"] = validDSN
+	require.NoError(t, r.Update(ctx, secret))
+	startJob := func(uid types.UID) *batchv1.Job {
+		t.Helper()
+		require.True(t, step())
+		attempt := dspa.Status.MLMDUpgrade.Attempt
+		require.NotNil(t, attempt)
+		require.Equal(t, mlmdClassifyStep, attempt.Step)
+		require.True(t, step())
+		job := &batchv1.Job{}
+		require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: "operator", Name: attempt.Job.Name}, job))
+		job.UID = uid
+		require.NoError(t, r.Update(ctx, job))
+		require.True(t, step())
+		require.Equal(t, string(uid), dspa.Status.MLMDUpgrade.Attempt.Job.UID)
+		return job
+	}
+	expiredJob := startJob("expired-classify-job")
+	require.NoError(t, r.Delete(ctx, expiredJob))
+	require.True(t, step())
+	require.Nil(t, dspa.Status.MLMDUpgrade.Attempt)
+	require.True(t, dspa.Status.MLMDUpgrade.FreshCandidate)
+
+	job := startJob("replacement-classify-job")
+	require.NotEqual(t, expiredJob.Name, job.Name)
+	finishMLMDTestJob(t, r, job, `{"version":1,"status":"classified","schema":"fresh"}`)
+	require.True(t, step())
+	assert.Equal(t, "FreshSchemaConfirmed", dspa.Status.MLMDUpgrade.Reason)
+	assert.False(t, dspa.Status.MLMDUpgrade.FreshCandidate)
+	assert.False(t, step())
+}
+
+func TestMLMDFreshPreflightEligibilityRequiresPositiveEvidence(t *testing.T) {
+	t.Setenv("DSPO_NAMESPACE", "operator")
+	for _, tc := range []struct {
+		name             string
+		attempt          *dspav1.MLMDUpgradeAttempt
+		currentCandidate bool
+		previouslyServed bool
+		want             bool
+	}{
+		{name: "old status without an attempt stays ineligible"},
+		{
+			name:    "positive evidence from an older attempt is preserved",
+			attempt: &dspav1.MLMDUpgradeAttempt{DSPAUID: "dspa-uid", Step: mlmdClassifyStep, FreshCandidate: true},
+			want:    true,
+		},
+		{
+			name:             "prior serving overrides both freshness markers",
+			attempt:          &dspav1.MLMDUpgradeAttempt{DSPAUID: "dspa-uid", Step: mlmdClassifyStep, FreshCandidate: true},
+			currentCandidate: true,
+			previouslyServed: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewFakeController()
+			dspa, _ := legacyMLMDTestDSPA()
+			dspa.Spec.Database = &dspav1.Database{ExternalDB: &dspav1.ExternalDB{Host: "mysql.example.test", Port: "3306", DBName: "pipelines"}}
+			dspa.Status.MLMDUpgrade = &dspav1.MLMDUpgradeStatus{
+				Phase:          dspav1.MLMDUpgradePreflightBlocked,
+				Attempt:        tc.attempt,
+				FreshCandidate: tc.currentCandidate,
+			}
+			if tc.previouslyServed {
+				dspa.Status.Components.APIServer.Url = "https://legacy.example.test"
+			}
+			ctx := t.Context()
+			require.NoError(t, r.Create(ctx, dspa))
+			_, held, err := r.reconcileMLMDUpgrade(ctx, dspa)
+			require.NoError(t, err)
+			require.True(t, held)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dspa), dspa))
+			assert.Nil(t, dspa.Status.MLMDUpgrade.Attempt)
+			assert.Equal(t, tc.want, dspa.Status.MLMDUpgrade.FreshCandidate)
+		})
+	}
 }
 
 func TestMLMDPreflightRejectsMismatchedRuntimeIdentity(t *testing.T) {

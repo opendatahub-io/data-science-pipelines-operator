@@ -80,15 +80,46 @@ func TestMLMDStopsAndRestoresLegacyAPIBeforeFence(t *testing.T) {
 	require.Equal(t, "cutover-profile-uid", status.FailedPrewriteProfileUID)
 }
 
-func TestMLMDDrainWaitsForQualifiedPrewriteProfile(t *testing.T) {
+func TestMLMDDrainRestoresLegacyWhenBackupProfileIsUnavailable(t *testing.T) {
 	t.Setenv("DSPO_NAMESPACE", "operator")
 	r := NewFakeController()
 	dspa, legacy := legacyMLMDTestDSPA()
-	status := &dspav1.MLMDUpgradeStatus{Attempt: &dspav1.MLMDUpgradeAttempt{Step: mlmdDrainVerified}}
+	status := &dspav1.MLMDUpgradeStatus{Attempt: &dspav1.MLMDUpgradeAttempt{Step: mlmdDrainVerified, Drain: &dspav1.MLMDDrainCheckpoint{}}}
 	require.NoError(t, r.prepareMLMDPrewrite(t.Context(), dspa, legacy, status))
 	require.Nil(t, status.Attempt.Prewrite)
-	require.Equal(t, mlmdObserveDrain, status.Attempt.Step)
+	require.Equal(t, mlmdRestoreDrain, status.Attempt.Step)
+	require.Equal(t, "BackupProfileUnavailable", status.Reason)
 	require.Equal(t, int32(1), *legacy.Spec.Replicas)
+}
+
+func TestMLMDTerminatingBackupInputsBlockDrainButRemainReadableForRecovery(t *testing.T) {
+	for _, kind := range []string{"profile", "credentials"} {
+		t.Run(kind, func(t *testing.T) {
+			r, dspa, legacy, status := mlmdPrewriteTestFixture(t)
+			ctx := t.Context()
+			profile, err := r.readMLMDCutoverProfile(ctx, dspa, status.Attempt)
+			require.NoError(t, err)
+			require.NotNil(t, profile)
+			var input client.Object = profile.config
+			if kind == "credentials" {
+				input = profile.secret
+			}
+			input.SetFinalizers([]string{"test.example/retain"})
+			require.NoError(t, r.Update(ctx, input))
+			require.NoError(t, r.Delete(ctx, input))
+
+			readable, err := r.readMLMDCutoverProfile(ctx, dspa, status.Attempt)
+			require.NoError(t, err)
+			require.NotNil(t, readable)
+			require.Equal(t, profile.config.UID, readable.config.UID)
+			require.Equal(t, profile.secret.UID, readable.secret.UID)
+			ready, err := r.checkMLMDDrainReadiness(ctx, dspa, legacy, status)
+			require.NoError(t, err)
+			require.False(t, ready)
+			require.Equal(t, "BackupProfileUnavailable", status.Reason)
+			require.Nil(t, status.Attempt.Drain.Check)
+		})
+	}
 }
 
 func TestMLMDFenceJobRequiresCheckpointAndRollbackWaits(t *testing.T) {

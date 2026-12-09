@@ -55,6 +55,29 @@ func (m *maintenance) prepare(ctx context.Context) (*artifact, error) {
 	if err := m.acquire(ctx); err != nil {
 		return nil, err
 	}
+	accounts, err := m.verifyReadiness(ctx)
+	if err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(fenceSnapshot{Identity: m.identity, ServerUUID: m.config.ServerUUID, Accounts: accounts})
+	if err != nil {
+		return nil, err
+	}
+	key := m.objectKey("writer-state.json")
+	version, err := m.store.put(ctx, key, bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, err
+	}
+	m.snapshot = artifact{VersionID: version, Digest: digest(data)}
+	if _, err := m.readSnapshot(ctx); err != nil {
+		return nil, err
+	}
+	return &m.snapshot, nil
+}
+
+// verifyReadiness inspects live dependencies without locking the writer or
+// publishing the attempt's rollback snapshot.
+func (m *maintenance) verifyReadiness(ctx context.Context) ([]writerAccount, error) {
 	if err := m.store.verifyBucket(ctx); err != nil {
 		return nil, err
 	}
@@ -77,20 +100,7 @@ func (m *maintenance) prepare(ctx context.Context) (*artifact, error) {
 	if err := m.verifyWriterGrants(ctx, accounts); err != nil {
 		return nil, err
 	}
-	data, err := json.Marshal(fenceSnapshot{Identity: m.identity, ServerUUID: m.config.ServerUUID, Accounts: accounts})
-	if err != nil {
-		return nil, err
-	}
-	key := m.objectKey("writer-state.json")
-	version, err := m.store.put(ctx, key, bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return nil, err
-	}
-	m.snapshot = artifact{VersionID: version, Digest: digest(data)}
-	if _, err := m.readSnapshot(ctx); err != nil {
-		return nil, err
-	}
-	return &m.snapshot, nil
+	return accounts, nil
 }
 
 func (m *maintenance) verifyReader(ctx context.Context) error {

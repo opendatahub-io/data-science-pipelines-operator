@@ -7,6 +7,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -176,7 +177,17 @@ func mlmdAuthorizeWrites(dspa *dspav1.DataSciencePipelinesApplication, now time.
 }
 
 func (r *DSPAReconciler) reconcileMLMDWriteAuthorization(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, status *dspav1.MLMDUpgradeStatus, profile *mlmdCutoverProfile) error {
+	if reason, message := mlmdManagedRuntimeRequirement(dspa); reason != "" {
+		mlmdBeginPrewriteRestore(status)
+		status.Reason, status.Message = reason, message
+		return nil
+	}
 	attempt := status.Attempt
+	if message := mlmdTargetImageMismatch(dspa, attempt, profile); message != "" {
+		mlmdBeginPrewriteRestore(status)
+		status.Reason, status.Message = "TargetImagesUnqualified", message
+		return nil
+	}
 	inputs, err := r.readMLMDPostwriteInputs(ctx, dspa, attempt, profile)
 	if err != nil {
 		return err
@@ -364,7 +375,7 @@ func matchesMLMDPostwriteJob(actual, expected *batchv1.Job) bool {
 	return matchesMLMDPreflightJob(actual, expected)
 }
 
-func (r *DSPAReconciler) reconcileMLMDPostwrite(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication) (ctrl.Result, bool, error) {
+func (r *DSPAReconciler) reconcileMLMDPostwrite(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication) (result ctrl.Result, held bool, reconcileErr error) {
 	status := dspa.Status.MLMDUpgrade.DeepCopy()
 	attempt := status.Attempt
 	checkpoint := attempt.Postwrite
@@ -373,8 +384,66 @@ func (r *DSPAReconciler) reconcileMLMDPostwrite(ctx context.Context, dspa *dspav
 		status.Reason, status.Message = reason, message
 		return poll, true, r.commitMLMDStatus(ctx, dspa, status)
 	}
-	if checkpoint.AuthorizedAt.IsZero() || checkpoint.Generation != dspa.Generation || attempt.DSPAUID != string(dspa.UID) || attempt.Prewrite == nil || attempt.Drain == nil ||
-		attempt.SourceAPI == nil || attempt.Scheduler == nil || attempt.DatabaseIdentity != mlmdDatabaseIdentity(dspa) {
+	if checkpoint.AuthorizedAt.IsZero() || attempt.DSPAUID != string(dspa.UID) || attempt.Prewrite == nil || attempt.Drain == nil ||
+		attempt.SourceAPI == nil || attempt.Scheduler == nil {
+		return hold("CutoverRecoveryRequired", "The authorized DSPA or its cutover checkpoint could not be verified.")
+	}
+	// Close using the saved Route identity even if inputs used only for forward
+	// validation have disappeared or the DSPA has changed since authorization.
+	switch attempt.Step {
+	case mlmdCloseFailedReopen:
+		closeErr := r.closeMLMDReopenedAccess(ctx, dspa, status)
+		statusErr := r.commitMLMDStatus(ctx, dspa, status)
+		return poll, true, errors.Join(closeErr, statusErr)
+	case mlmdVerifyReopened:
+		if checkpoint.ReopenDeadline != nil {
+			// Verification API calls and retries share the persisted deadline.
+			// controller-runtime ignores RequeueAfter when a reconcile returns an error.
+			deadline := checkpoint.ReopenDeadline.Time
+			defer func() {
+				remaining := time.Until(deadline)
+				if reconcileErr != nil {
+					r.Log.Error(reconcileErr, "Cannot reconcile MLMD public reopening", "dspa", client.ObjectKeyFromObject(dspa))
+					result = ctrl.Result{RequeueAfter: max(time.Second, min(mlmdPollInterval, remaining))}
+					reconcileErr = nil
+				} else if attempt.Step == mlmdVerifyReopened && result.RequeueAfter > 0 {
+					result.RequeueAfter = min(result.RequeueAfter, max(time.Millisecond, remaining))
+				}
+			}()
+		}
+		if mlmdReopenVerificationElapsed(checkpoint) {
+			expireMLMDReopenVerification(status)
+			commitCtx, cancel := context.WithTimeout(ctx, mlmdPollInterval)
+			defer cancel()
+			return ctrl.Result{RequeueAfter: time.Millisecond}, true, r.commitMLMDStatus(commitCtx, dspa, status)
+		}
+		if checkpoint.ReopenDeadline == nil {
+			// Older checkpoints can already be public, including when the Route
+			// patch succeeded before the previous status update was persisted.
+			route, err := r.liveMLMDRoute(ctx, dspa)
+			if err != nil {
+				return poll, true, err
+			}
+			if !equality.Semantic.DeepEqual(mlmdRouteCurrentBackend(route), mlmdMaintenanceBackend(dspa)) {
+				snapshot, err := r.readMLMDDrainSnapshot(ctx, dspa, attempt)
+				if err != nil {
+					return poll, true, err
+				}
+				if string(route.UID) != snapshot.RouteUID || route.Spec.Host != snapshot.Host ||
+					!equality.Semantic.DeepEqual(mlmdRouteCurrentBackend(route), snapshot.Original) {
+					return poll, true, fmt.Errorf("the recorded DSPA Route changed during reopening")
+				}
+				checkpoint.ReopenDeadline = ptr.To(metav1.NewTime(time.Now().Add(mlmdReopenVerificationBudget)))
+				status.MaintenanceActive = false
+				return poll, true, r.commitMLMDStatus(ctx, dspa, status)
+			}
+		} else {
+			verificationCtx, cancel := context.WithDeadline(ctx, checkpoint.ReopenDeadline.Time)
+			defer cancel()
+			ctx = verificationCtx
+		}
+	}
+	if checkpoint.Generation != dspa.Generation || attempt.DatabaseIdentity != mlmdDatabaseIdentity(dspa) {
 		return hold("CutoverRecoveryRequired", "The authorized DSPA or database identity changed.")
 	}
 	if dspa.DeletionTimestamp != nil {

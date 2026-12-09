@@ -109,7 +109,7 @@ func mlmdLegacyAPISpecDigest(api *appsv1.Deployment) (string, error) {
 }
 
 func (r *DSPAReconciler) verifyMLMDCutoverAccounts(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, legacy *appsv1.Deployment, profile *mlmdCutoverProfile) (bool, error) {
-	apiEnv := mlmdLiteralEnv(legacy, mlmdAPIContainer)
+	apiEnv := mlmdLiteralEnv(legacy.Spec.Template.Spec.Containers, mlmdAPIContainer)
 	if apiEnv["DBCONFIG_MYSQLCONFIG_USER"] != profile.config.Data["legacyWriter"] {
 		return false, nil
 	}
@@ -121,15 +121,15 @@ func (r *DSPAReconciler) verifyMLMDCutoverAccounts(ctx context.Context, dspa *ds
 	if !ownedByThisDSPA(metadata, dspa) || !legacyAPIAvailable(metadata) {
 		return false, nil
 	}
-	env := mlmdLiteralEnv(metadata, "container")
+	env := mlmdLiteralEnv(metadata.Spec.Template.Spec.Containers, "container")
 	endpoint := net.JoinHostPort(env["MYSQL_HOST"], env["MYSQL_PORT"]) + "/" + env["MYSQL_DATABASE"]
 	return env["DBCONFIG_USER"] == profile.config.Data["mlmdReader"] &&
 		fmt.Sprintf("%x", sha256.Sum256([]byte(endpoint))) == profile.config.Data["mlmdDatabaseIdentity"], nil
 }
 
-func mlmdLiteralEnv(deployment *appsv1.Deployment, containerName string) map[string]string {
+func mlmdLiteralEnv(containers []corev1.Container, containerName string) map[string]string {
 	contents := make(map[string]string)
-	for _, container := range deployment.Spec.Template.Spec.Containers {
+	for _, container := range containers {
 		if container.Name == containerName {
 			for _, entry := range container.Env {
 				if entry.ValueFrom == nil {
@@ -149,8 +149,7 @@ func (r *DSPAReconciler) prepareMLMDPrewrite(ctx context.Context, dspa *dspav1.D
 		return err
 	}
 	if profile == nil {
-		attempt.Step = mlmdObserveDrain
-		status.Message = "Drain verified. Waiting for the release-qualified fence and backup profile."
+		mlmdBeginRestore(status, "BackupProfileUnavailable")
 		return nil
 	}
 	if profile.config.Data["targetQualification"] != "" && attempt.Drain.HistoricalDigest == "" {
@@ -187,11 +186,10 @@ func (r *DSPAReconciler) prepareMLMDPrewrite(ctx context.Context, dspa *dspav1.D
 		return err
 	}
 	if !accountsVerified {
-		attempt.Step = mlmdObserveDrain
-		status.Message = "Drain verified. The legacy writer and independent MLMD account could not be verified."
+		mlmdBeginRestore(status, "BackupAccountsUnverified")
 		return nil
 	}
-	readProfile, err := r.readMLMDProfile(ctx, os.Getenv("DSPO_NAMESPACE"), dspa, legacy, false)
+	readProfile, _, err := r.readMLMDProfile(ctx, os.Getenv("DSPO_NAMESPACE"), dspa, legacy, false)
 	if err != nil {
 		return err
 	}
@@ -608,6 +606,22 @@ func mlmdPrewriteJobName(attempt *dspav1.MLMDUpgradeAttempt, action string) stri
 	return "mlmd-" + action + "-" + attempt.ID
 }
 
+func configureMLMDMaintenanceJob(job *batchv1.Job, dspa *dspav1.DataSciencePipelinesApplication, attempt *dspav1.MLMDUpgradeAttempt, profile *mlmdCutoverProfile, action string) {
+	pod := &job.Spec.Template.Spec
+	container := &pod.Containers[0]
+	container.Command = []string{"/bin/mlmd-maintenance"}
+	container.Args = []string{action, "--credentials=/credentials", "--scratch=/scratch",
+		"--attempt=" + attempt.ID, "--database-identity=" + attempt.DatabaseIdentity, "--namespace=" + dspa.Namespace,
+		"--api=" + attempt.SourceAPI.Name, "--api-uid=" + attempt.SourceAPI.UID,
+		"--scheduler=" + attempt.Scheduler.Name, "--scheduler-uid=" + attempt.Scheduler.UID,
+		"--legacy-writer=" + profile.config.Data["legacyWriter"], "--mlmd-reader=" + profile.config.Data["mlmdReader"],
+		"--mlmd-database-identity=" + profile.config.Data["mlmdDatabaseIdentity"],
+		"--minimum-retention=" + profile.budget.String(),
+		"--result=/dev/termination-log",
+	}
+	pod.Volumes[0].Secret.Items = nil
+}
+
 func (r *DSPAReconciler) reconcileMLMDPrewriteJob(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, attempt *dspav1.MLMDUpgradeAttempt, profile *mlmdCutoverProfile, action string) (*mlmdDrainCheckResult, error) {
 	checkpoint := attempt.Prewrite
 	jobName := mlmdPrewriteJobName(attempt, action)
@@ -630,7 +644,7 @@ func (r *DSPAReconciler) reconcileMLMDPrewriteJob(ctx context.Context, dspa *dsp
 	pod := &job.Spec.Template.Spec
 	container := &pod.Containers[0]
 	if action == "verify-fence" {
-		readProfile, err := r.readMLMDProfile(ctx, namespace, dspa, nil, true)
+		readProfile, _, err := r.readMLMDProfile(ctx, namespace, dspa, nil, true)
 		if err != nil || readProfile == nil || readProfile.targetImage != attempt.TargetImage {
 			if err != nil {
 				return nil, err
@@ -654,20 +668,10 @@ func (r *DSPAReconciler) reconcileMLMDPrewriteJob(ctx context.Context, dspa *dsp
 		container.Args = append(container.Args, "--gate-only", "--namespace="+dspa.Namespace,
 			"--deployment="+attempt.SourceAPI.Name, "--recurring-deployment="+attempt.Scheduler.Name)
 	} else {
-		container.Command = []string{"/bin/mlmd-maintenance"}
-		container.Args = []string{action, "--credentials=/credentials", "--scratch=/scratch",
-			"--attempt=" + attempt.ID, "--database-identity=" + attempt.DatabaseIdentity, "--namespace=" + dspa.Namespace,
-			"--api=" + attempt.SourceAPI.Name, "--api-uid=" + attempt.SourceAPI.UID,
-			"--scheduler=" + attempt.Scheduler.Name, "--scheduler-uid=" + attempt.Scheduler.UID,
-			"--legacy-writer=" + profile.config.Data["legacyWriter"], "--mlmd-reader=" + profile.config.Data["mlmdReader"],
-			"--mlmd-database-identity=" + profile.config.Data["mlmdDatabaseIdentity"],
-			"--minimum-retention=" + profile.budget.String(),
-			"--result=/dev/termination-log",
-		}
+		configureMLMDMaintenanceJob(job, dspa, attempt, profile, action)
 		if snapshot := checkpoint.FenceSnapshot; snapshot != nil {
 			container.Args = append(container.Args, "--snapshot-version="+snapshot.VersionID, "--snapshot-sha256="+snapshot.Digest)
 		}
-		pod.Volumes[0].Secret.Items = nil
 	}
 	live := &batchv1.Job{}
 	err := r.liveReader().Get(ctx, client.ObjectKeyFromObject(job), live)

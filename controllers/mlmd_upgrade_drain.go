@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -41,6 +42,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+const mlmdBackupReadiness = "backup-readiness"
 
 const (
 	mlmdPrepareDrain   = "PreparingDrain"
@@ -243,7 +246,7 @@ func (r *DSPAReconciler) advanceMLMDDrain(ctx context.Context, dspa *dspav1.Data
 	status.LegacyAPIServing = legacyAPIAvailable(legacy)
 
 	if !mlmdIsRestoring(attempt.Step) {
-		profile, err := r.readMLMDProfile(ctx, os.Getenv("DSPO_NAMESPACE"), dspa, legacy, false)
+		profile, _, err := r.readMLMDProfile(ctx, os.Getenv("DSPO_NAMESPACE"), dspa, legacy, false)
 		if err != nil {
 			return err
 		}
@@ -329,27 +332,10 @@ func (r *DSPAReconciler) advanceMLMDDrain(ctx context.Context, dspa *dspav1.Data
 		// Keep the preflight digest for deferral before a post-pause baseline exists.
 		drain.ScheduleDigest = result.Digest
 		attempt.Step, drain.Check = mlmdRouteDrain, nil
-		status.Phase, status.Reason = dspav1.MLMDUpgradeDraining, "RoutingMaintenance"
-		status.Message = "Putting the public API into maintenance."
+		status.Phase, status.Reason = dspav1.MLMDUpgradeQueued, "CheckingBackupReadiness"
+		status.Message = "Checking backup readiness before putting the public API into maintenance."
 	case mlmdRouteDrain:
-		snapshot, err := r.readMLMDDrainSnapshot(ctx, dspa, attempt)
-		if err != nil {
-			return err
-		}
-		route, err := r.liveMLMDRoute(ctx, dspa)
-		if err != nil {
-			return err
-		}
-		if err := r.patchMLMDRouteBackend(ctx, route, snapshot.RouteUID, snapshot.Host, snapshot.Original, mlmdMaintenanceBackend(dspa)); err != nil {
-			return err
-		}
-		ready, err := probeMLMDRoute(ctx, snapshot.Host)
-		if err != nil || !ready {
-			return err
-		}
-		status.MaintenanceActive = true
-		attempt.Step = mlmdRestrictDrain
-		status.Reason = "RestrictingWrites"
+		return r.advanceMLMDRouteDrain(ctx, dspa, legacy, status)
 	case mlmdRestrictDrain:
 		guarded, err := r.reconcileMLMDAdmission(ctx, dspa, attempt, true)
 		if err != nil || !guarded {
@@ -501,8 +487,8 @@ func (r *DSPAReconciler) advanceMLMDDrain(ctx context.Context, dspa *dspav1.Data
 		if err := r.patchMLMDRouteBackend(ctx, route, snapshot.RouteUID, snapshot.Host, mlmdMaintenanceBackend(dspa), snapshot.Original); err != nil {
 			return err
 		}
-		if err := probeMLMDLegacyRoute(ctx, snapshot.Host); err != nil {
-			return err
+		if err := r.probeMLMDLegacyRoute(ctx, dspa, snapshot.Host); err != nil {
+			return fmt.Errorf("verify restored legacy Route: %w", err)
 		}
 		if err := r.removeMLMDAdmission(ctx, dspa, attempt); err != nil {
 			return err
@@ -723,12 +709,98 @@ func (r *DSPAReconciler) readMLMDDrainSnapshot(ctx context.Context, dspa *dspav1
 	return snapshot, nil
 }
 
+func (r *DSPAReconciler) advanceMLMDRouteDrain(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, legacy *appsv1.Deployment, status *dspav1.MLMDUpgradeStatus) error {
+	attempt := status.Attempt
+	snapshot, err := r.readMLMDDrainSnapshot(ctx, dspa, attempt)
+	if err != nil {
+		return err
+	}
+	route, err := r.liveMLMDRoute(ctx, dspa)
+	if err != nil {
+		return err
+	}
+	// A previous reconcile may have patched the Route before persisting status.
+	if equality.Semantic.DeepEqual(mlmdRouteCurrentBackend(route), snapshot.Original) {
+		ready, err := r.checkMLMDDrainReadiness(ctx, dspa, legacy, status)
+		if err != nil || !ready {
+			return err
+		}
+	}
+	if err := r.routeMLMDMaintenance(ctx, dspa, route, snapshot); err != nil {
+		return err
+	}
+	status.Phase, status.MaintenanceActive = dspav1.MLMDUpgradeDraining, true
+	attempt.Step, attempt.Drain.Check = mlmdRestrictDrain, nil
+	status.Reason = "RestrictingWrites"
+	status.Message = "The public API is in maintenance. Restricting submissions before drain."
+	return nil
+}
+
+func (r *DSPAReconciler) checkMLMDDrainReadiness(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, legacy *appsv1.Deployment, status *dspav1.MLMDUpgradeStatus) (bool, error) {
+	status.Phase = dspav1.MLMDUpgradePreflightBlocked
+	if reason, message := mlmdManagedRuntimeRequirement(dspa); reason != "" {
+		status.Reason, status.Message = reason, message
+		return false, nil
+	}
+	attempt := status.Attempt
+	profile, err := r.readMLMDCutoverProfile(ctx, dspa, attempt)
+	if err != nil {
+		return false, err
+	}
+	if profile == nil || profile.config.DeletionTimestamp != nil || profile.secret.DeletionTimestamp != nil {
+		status.Reason = "BackupProfileUnavailable"
+		status.Message = "The qualified fence and backup profile must be available before maintenance."
+		return false, nil
+	}
+	if message := mlmdTargetImageMismatch(dspa, attempt, profile); message != "" {
+		status.Reason, status.Message = "TargetImagesUnqualified", message
+		return false, nil
+	}
+	accountsVerified, err := r.verifyMLMDCutoverAccounts(ctx, dspa, legacy, profile)
+	if err != nil {
+		return false, err
+	}
+	if !accountsVerified {
+		status.Reason = "BackupAccountsUnverified"
+		status.Message = "The legacy writer and independent MLMD reader must match the backup profile."
+		return false, nil
+	}
+	status.Phase, status.Reason = dspav1.MLMDUpgradeQueued, "CheckingBackupReadiness"
+	status.Message = "Checking backup readiness before putting the public API into maintenance."
+
+	// Replacing either immutable input invalidates previous Job evidence.
+	inputs := sha256.Sum256([]byte(attempt.ID + "/" + string(profile.config.UID) + "/" + string(profile.secret.UID)))
+	jobName := fmt.Sprintf("mlmd-ready-%x", inputs[:24])
+	if attempt.Drain.Check == nil || attempt.Drain.Check.Name != jobName {
+		attempt.Drain.Check = &dspav1.MLMDUpgradeJob{Name: jobName}
+		return false, nil
+	}
+	checkAttempt := attempt.DeepCopy()
+	checkAttempt.Job = attempt.Drain.Check
+	job := mlmdPreflightJob(profile.secret.Namespace, dspa, checkAttempt, &mlmdPreflightProfile{
+		targetImage: profile.config.Data["image"], secret: profile.secret.Name, classify: true,
+	})
+	job.Labels[config.MLMDCheckLabel] = mlmdBackupReadiness
+	job.Spec.TTLSecondsAfterFinished = ptr.To(int32(300))
+	configureMLMDMaintenanceJob(job, dspa, attempt, profile, mlmdBackupReadiness)
+	result, err := r.observeMLMDDrainCheck(ctx, attempt.Drain, job)
+	if err != nil || result == nil {
+		return false, err
+	}
+	if !mlmdPrewriteResultMatches(attempt, result, "backup-ready") {
+		status.Phase, status.Reason = dspav1.MLMDUpgradePreflightBlocked, "BackupReadinessUnverified"
+		status.Message = "The backup readiness Job could not verify the required accounts and storage. Inspect the Job in the operator namespace."
+		return false, nil
+	}
+	return true, nil
+}
+
 func (r *DSPAReconciler) reconcileMLMDDrainCheck(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, legacy *appsv1.Deployment, attempt *dspav1.MLMDUpgradeAttempt, mode string) (*mlmdDrainCheckResult, error) {
 	if attempt.Drain.Check == nil {
 		attempt.Drain.Check = &dspav1.MLMDUpgradeJob{Name: "mlmd-check-" + uuid.NewString()}
 		return nil, nil
 	}
-	profile, err := r.readMLMDProfile(ctx, os.Getenv("DSPO_NAMESPACE"), dspa, legacy, false)
+	profile, _, err := r.readMLMDProfile(ctx, os.Getenv("DSPO_NAMESPACE"), dspa, legacy, false)
 	if err != nil {
 		return nil, err
 	}
@@ -759,11 +831,15 @@ func (r *DSPAReconciler) reconcileMLMDDrainCheck(ctx context.Context, dspa *dspa
 		container.Args = slices.DeleteFunc(container.Args, func(arg string) bool { return arg == "validate" })
 		container.Args = append(container.Args, "--"+mode)
 	}
+	return r.observeMLMDDrainCheck(ctx, attempt.Drain, job)
+}
+
+func (r *DSPAReconciler) observeMLMDDrainCheck(ctx context.Context, drain *dspav1.MLMDDrainCheckpoint, job *batchv1.Job) (*mlmdDrainCheckResult, error) {
 	live := &batchv1.Job{}
-	err = r.liveReader().Get(ctx, client.ObjectKeyFromObject(job), live)
+	err := r.liveReader().Get(ctx, client.ObjectKeyFromObject(job), live)
 	if apierrs.IsNotFound(err) {
-		if attempt.Drain.Check.UID != "" {
-			attempt.Drain.Check = nil
+		if drain.Check.UID != "" {
+			drain.Check = nil
 			return nil, nil
 		}
 		return nil, r.ensureMLMDPreflightJob(ctx, job)
@@ -771,14 +847,19 @@ func (r *DSPAReconciler) reconcileMLMDDrainCheck(ctx context.Context, dspa *dspa
 	if err != nil {
 		return nil, err
 	}
-	if !matchesMLMDPreflightJob(live, job) || (attempt.Drain.Check.UID != "" && string(live.UID) != attempt.Drain.Check.UID) {
+	if !matchesMLMDPreflightJob(live, job) || (drain.Check.UID != "" && string(live.UID) != drain.Check.UID) {
 		return nil, fmt.Errorf("the recorded drain check Job could not be verified")
 	}
-	attempt.Drain.Check.UID = string(live.UID)
-	if mlmdJobFinished(live) {
-		return r.readMLMDDrainCheckResult(ctx, live)
+	drain.Check.UID = string(live.UID)
+	if live.DeletionTimestamp != nil || !mlmdJobFinished(live) {
+		return nil, nil
 	}
-	return nil, nil
+	if job.Labels[config.MLMDCheckLabel] == mlmdBackupReadiness && !slices.ContainsFunc(live.Status.Conditions, func(condition batchv1.JobCondition) bool {
+		return condition.Status == corev1.ConditionTrue && condition.Type == batchv1.JobComplete
+	}) {
+		return &mlmdDrainCheckResult{Status: "unverified"}, nil
+	}
+	return r.readMLMDDrainCheckResult(ctx, live)
 }
 
 func (r *DSPAReconciler) readMLMDDrainCheckResult(ctx context.Context, job *batchv1.Job) (*mlmdDrainCheckResult, error) {

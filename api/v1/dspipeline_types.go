@@ -656,6 +656,8 @@ type MLMDUpgradeStatus struct {
 	Message           string           `json:"message,omitempty"`
 	LegacyAPIServing  bool             `json:"legacyAPIServing"`
 	MaintenanceActive bool             `json:"maintenanceActive"`
+	// FreshCandidate preserves eligibility to accept a fresh schema across preflight attempts.
+	FreshCandidate bool `json:"freshCandidate,omitempty"`
 	// TrafficFingerprint binds the OpenShift qualification receipt to the observed ingress configuration.
 	TrafficFingerprint string `json:"trafficFingerprint,omitempty"`
 	// FailedPrewriteProfileUID blocks automatic retries after pre-write rollback.
@@ -674,13 +676,14 @@ type MLMDUpgradeAttempt struct {
 	TargetImage      string                   `json:"targetImage"`
 	InputFingerprint string                   `json:"inputFingerprint"`
 	DatabaseIdentity string                   `json:"databaseIdentity,omitempty"`
-	FreshCandidate   bool                     `json:"freshCandidate,omitempty"`
 	SourceAPI        *MLMDUpgradeDeployment   `json:"sourceAPI,omitempty"`
 	Scheduler        *MLMDUpgradeDeployment   `json:"scheduler,omitempty"`
 	Job              *MLMDUpgradeJob          `json:"job,omitempty"`
 	Drain            *MLMDDrainCheckpoint     `json:"drain,omitempty"`
 	Prewrite         *MLMDPrewriteCheckpoint  `json:"prewrite,omitempty"`
 	Postwrite        *MLMDPostwriteCheckpoint `json:"postwrite,omitempty"`
+	// FreshCandidate mirrors the status field for compatibility with older controllers.
+	FreshCandidate bool `json:"freshCandidate,omitempty"`
 }
 
 // MLMDPostwriteCheckpoint is the durable authorization to write to the fenced database.
@@ -694,6 +697,8 @@ type MLMDPostwriteCheckpoint struct {
 	CandidatePodUID    string          `json:"candidatePodUID,omitempty"`
 	SmokeJobUID        string          `json:"smokeJobUID,omitempty"`
 	Check              *MLMDUpgradeJob `json:"check,omitempty"`
+	// ReopenDeadline bounds public Route verification, including Job creation and result observation.
+	ReopenDeadline *metav1.Time `json:"reopenDeadline,omitempty"`
 }
 
 // MLMDPrewriteCheckpoint binds the legacy shutdown and reversible database work

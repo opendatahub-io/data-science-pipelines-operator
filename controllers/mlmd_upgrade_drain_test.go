@@ -19,8 +19,15 @@ limitations under the License.
 package controllers
 
 import (
+	"context"
 	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	dspav1 "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
@@ -29,6 +36,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -40,7 +48,37 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
+
+func TestMLMDProjectWriteDenialReportsIncompleteSweep(t *testing.T) {
+	r := NewFakeController()
+	ctx := t.Context()
+	dspa, _ := legacyMLMDTestDSPA()
+	require.NoError(t, r.Create(ctx, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "project-editors", Namespace: dspa.Namespace},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "edit"},
+		Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: rbacv1.UserKind, Name: "editor"}},
+	}))
+	reviewCalls := 0
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
+			require.IsType(t, &authorizationv1.SubjectAccessReview{}, obj)
+			_, hasDeadline := ctx.Deadline()
+			require.True(t, hasDeadline)
+			reviewCalls++
+			if reviewCalls == 2 {
+				return context.DeadlineExceeded
+			}
+			return nil
+		},
+	})
+	denied, err := r.mlmdDenyProjectSubmissions(ctx, dspa)
+	assert.False(t, denied)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorContains(t, err, "after 1 of 4 SubjectAccessReviews")
+	assert.Equal(t, 2, reviewCalls)
+}
 
 func TestMLMDWriteBindingWithdrawsOnlyDrainingDSPA(t *testing.T) {
 	r := NewFakeController()
@@ -134,6 +172,195 @@ func TestMLMDRouteBackendIsReversibleWithUIDCheck(t *testing.T) {
 	require.Equal(t, offline, mlmdRouteCurrentBackend(route))
 	require.NoError(t, r.patchMLMDRouteBackend(ctx, route, string(route.UID), route.Spec.Host, offline, before))
 	require.Equal(t, before, mlmdRouteCurrentBackend(route))
+}
+
+func TestMLMDMaintenanceRouteRequiresTrustedLegacyEndpointAndVerifiedResponse(t *testing.T) {
+	t.Setenv("DSPO_NAMESPACE", "operator")
+	r := NewFakeController()
+	ctx := t.Context()
+	dspa, _ := legacyMLMDTestDSPA()
+	key := client.ObjectKey{Namespace: dspa.Namespace, Name: apiServerDefaultResourceNamePrefix + dspa.Name}
+	var responderReady atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		live := &routev1.Route{}
+		if err := r.Get(req.Context(), key, live); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if live.Spec.To.Name == key.Name {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if responderReady.Load() {
+			_, _ = io.WriteString(w, mlmdMaintenanceBody)
+		}
+	}))
+	t.Cleanup(server.Close)
+	host := strings.TrimPrefix(server.URL, "https://")
+	route := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: key.Name, Namespace: key.Namespace, UID: "route-uid",
+			OwnerReferences: []metav1.OwnerReference{dspaOwnerRef(dspa)},
+		},
+		Spec: routev1.RouteSpec{
+			Host: host, To: routev1.RouteTargetReference{Kind: "Service", Name: key.Name},
+			TLS: &routev1.TLSConfig{Termination: routev1.TLSTerminationReencrypt, DestinationCACertificate: "backend-ca"},
+		},
+	}
+	require.NoError(t, r.Create(ctx, route))
+	snapshot := mlmdDrainSnapshot{RouteUID: string(route.UID), Host: host, Original: mlmdRouteCurrentBackend(route)}
+	ingressCA := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	bundle := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: config.GlobalODHCaBundleConfigMapName, Namespace: dspa.Namespace},
+		Data:       map[string]string{"odh-ca-bundle.crt": ingressCA},
+	}
+	require.NoError(t, r.Create(ctx, bundle))
+	// Only the platform bundle in the operator namespace may supply Route trust.
+	assert.ErrorContains(t, r.routeMLMDMaintenance(ctx, dspa, route, snapshot), "certificate signed by unknown authority")
+	require.NoError(t, r.Get(ctx, key, route))
+	assert.Equal(t, snapshot.Original, mlmdRouteCurrentBackend(route))
+
+	operatorBundle := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: bundle.Name, Namespace: "operator"},
+		Data:       map[string]string{"odh-ca-bundle.crt": "invalid PEM"},
+	}
+	require.NoError(t, r.Create(ctx, operatorBundle))
+	assert.ErrorContains(t, r.routeMLMDMaintenance(ctx, dspa, route, snapshot), "invalid Route trust bundle")
+	operatorBundle.Data["odh-ca-bundle.crt"] = ingressCA
+	require.NoError(t, r.Update(ctx, operatorBundle))
+	_, port, err := net.SplitHostPort(host)
+	require.NoError(t, err)
+	assert.ErrorContains(t, r.probeMLMDLegacyRoute(ctx, dspa, net.JoinHostPort("localhost", port)), "not localhost")
+
+	// The router can return its own 503 while it converges.
+	assert.ErrorContains(t, r.routeMLMDMaintenance(ctx, dspa, route, snapshot), "expected maintenance response (HTTP 503)")
+	require.NoError(t, r.Get(ctx, key, route))
+	assert.Equal(t, mlmdMaintenanceBackend(dspa), mlmdRouteCurrentBackend(route))
+	responderReady.Store(true)
+	require.NoError(t, r.routeMLMDMaintenance(ctx, dspa, route, snapshot))
+}
+
+func TestMLMDRouteWaitsForBackupReadiness(t *testing.T) {
+	r, dspa, legacy, status := mlmdPrewriteTestFixture(t)
+	ctx := t.Context()
+	attempt := status.Attempt
+	attempt.Step = mlmdRouteDrain
+	attempt.Prewrite = nil
+	profile, err := r.readMLMDCutoverProfile(ctx, dspa, attempt)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	setMLMDTestTargetImages(dspa, attempt, profile.config.Data)
+	require.NoError(t, r.Delete(ctx, profile.config))
+	profile.config.ResourceVersion, profile.config.UID = "", "qualified-cutover-profile"
+	require.NoError(t, r.Create(ctx, profile.config))
+	key := client.ObjectKey{Namespace: dspa.Namespace, Name: apiServerDefaultResourceNamePrefix + dspa.Name}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		route := &routev1.Route{}
+		if err := r.Get(req.Context(), key, route); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if route.Spec.To.Name == key.Name {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, mlmdMaintenanceBody)
+	}))
+	t.Cleanup(server.Close)
+	route := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, UID: "route-uid",
+			OwnerReferences: []metav1.OwnerReference{dspaOwnerRef(dspa)}},
+		Spec: routev1.RouteSpec{
+			Host: strings.TrimPrefix(server.URL, "https://"),
+			To:   routev1.RouteTargetReference{Kind: "Service", Name: key.Name},
+			TLS:  &routev1.TLSConfig{Termination: routev1.TLSTerminationReencrypt},
+		},
+	}
+	original := mlmdRouteCurrentBackend(route)
+	snapshot, err := json.Marshal(mlmdDrainSnapshot{RouteUID: string(route.UID), Host: route.Spec.Host, Original: original})
+	require.NoError(t, err)
+	snapshotKey := mlmdDrainSnapshotKey(attempt)
+	require.NoError(t, r.Create(ctx, route))
+	require.NoError(t, r.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: snapshotKey.Name, Namespace: snapshotKey.Namespace, UID: "route-snapshot",
+			Labels: map[string]string{mlmdDSPAUIDLabel: string(dspa.UID)}},
+		Immutable: ptr.To(true), Data: map[string]string{"route": string(snapshot)},
+	}))
+	require.NoError(t, r.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: config.GlobalODHCaBundleConfigMapName, Namespace: "operator"},
+		Data:       map[string]string{"odh-ca-bundle.crt": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))},
+	}))
+
+	advance := func() {
+		t.Helper()
+		require.NoError(t, r.advanceMLMDRouteDrain(ctx, dspa, legacy, status))
+		require.NoError(t, r.Get(ctx, key, route))
+	}
+	stillServing := func() {
+		t.Helper()
+		require.Equal(t, original, mlmdRouteCurrentBackend(route))
+		require.Equal(t, mlmdRouteDrain, attempt.Step)
+		require.False(t, status.MaintenanceActive)
+	}
+	credentials := &corev1.Secret{}
+	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: "operator", Name: "credentials"}, credentials))
+	require.NoError(t, r.Delete(ctx, credentials))
+	advance()
+	stillServing()
+	require.Equal(t, "BackupProfileUnavailable", status.Reason)
+	require.Nil(t, attempt.Drain.Check)
+
+	credentials.ResourceVersion, credentials.UID = "", "readiness-credentials"
+	require.NoError(t, r.Create(ctx, credentials))
+	dspa.Spec.PersistenceAgent.Deploy = false
+	advance()
+	stillServing()
+	require.Equal(t, mlmdPersistenceDeploymentRequired, status.Reason)
+	require.Nil(t, attempt.Drain.Check)
+	dspa.Spec.PersistenceAgent.Deploy = true
+	approvedLauncher := dspa.Spec.APIServer.ArgoLauncherImage
+	dspa.Spec.APIServer.ArgoLauncherImage = "registry.example.test/launcher:mutable"
+	advance()
+	stillServing()
+	require.Equal(t, "TargetImagesUnqualified", status.Reason)
+	require.Nil(t, attempt.Drain.Check)
+	dspa.Spec.APIServer.ArgoLauncherImage = approvedLauncher
+
+	advance() // Commit the Job reference.
+	stillServing()
+	require.NotNil(t, attempt.Drain.Check, status.Message)
+	advance() // Create the Job.
+	job := &batchv1.Job{}
+	jobKey := client.ObjectKey{Namespace: "operator", Name: attempt.Drain.Check.Name}
+	require.NoError(t, r.Get(ctx, jobKey, job))
+	require.Equal(t, mlmdBackupReadiness, job.Spec.Template.Spec.Containers[0].Args[0])
+	require.False(t, ptr.Deref(job.Spec.Template.Spec.AutomountServiceAccountToken, true))
+	require.Positive(t, ptr.Deref(job.Spec.ActiveDeadlineSeconds, 0))
+	require.Positive(t, ptr.Deref(job.Spec.TTLSecondsAfterFinished, 0))
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+	require.NoError(t, r.Status().Update(ctx, job))
+	advance()
+	stillServing()
+	require.Equal(t, "BackupReadinessUnverified", status.Reason)
+
+	// A new credential UID must earn its own readiness result.
+	require.NoError(t, r.Delete(ctx, credentials))
+	credentials.ResourceVersion, credentials.UID = "", "replacement-credentials"
+	require.NoError(t, r.Create(ctx, credentials))
+	advance()
+	stillServing()
+	require.NotEqual(t, job.Name, attempt.Drain.Check.Name)
+	advance()
+	job = &batchv1.Job{}
+	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: "operator", Name: attempt.Drain.Check.Name}, job))
+	finishMLMDTestJob(t, r, job, `{"version":1,"status":"backup-ready","attemptID":"attempt","databaseIdentity":"database"}`)
+	advance()
+	require.Equal(t, mlmdMaintenanceBackend(dspa), mlmdRouteCurrentBackend(route))
+	require.Equal(t, mlmdRestrictDrain, attempt.Step)
+	require.True(t, status.MaintenanceActive)
+	require.Nil(t, attempt.Prewrite)
 }
 
 func TestMLMDSchedulerScaleWaitsForOwnedPodsAndRestoresIntent(t *testing.T) {

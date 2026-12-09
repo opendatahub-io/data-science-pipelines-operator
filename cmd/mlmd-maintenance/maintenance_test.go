@@ -51,11 +51,12 @@ func TestMaintenanceMySQLBackupRestore(t *testing.T) {
 	fixturePassword := "Fixture1!" + uuid.NewString()
 	schema, metadata, restored := "dspo_source_"+suffix, "dspo_metadata_"+suffix, "dspo_restored_"+suffix
 	writer, reader, backupUser, fenceUser := "writer_"+suffix, "reader_"+suffix, "backup_"+suffix, "fence_"+suffix
+	verifier := "verifier_" + suffix
 	for _, db := range []string{schema, metadata, restored} {
 		execFixture(t, admin, "CREATE DATABASE "+quotedIdentifier(db))
 		defer execFixture(t, admin, "DROP DATABASE "+quotedIdentifier(db))
 	}
-	for _, user := range []string{writer, reader, backupUser, fenceUser} {
+	for _, user := range []string{writer, reader, backupUser, fenceUser, verifier} {
 		execFixture(t, admin, "CREATE USER "+quotedLiteral(user)+"@'%' IDENTIFIED BY "+quotedLiteral(fixturePassword))
 		defer execFixture(t, admin, "DROP USER "+quotedLiteral(user)+"@'%'")
 	}
@@ -64,6 +65,7 @@ func TestMaintenanceMySQLBackupRestore(t *testing.T) {
 	execFixture(t, admin, "GRANT SELECT, INSERT, UPDATE ON "+quotedIdentifier(schema)+".* TO "+quotedLiteral(writer)+"@'%'")
 	execFixture(t, admin, "GRANT SELECT ON "+quotedIdentifier(metadata)+".* TO "+quotedLiteral(reader)+"@'%'")
 	execFixture(t, admin, "GRANT SELECT, SHOW VIEW ON "+quotedIdentifier(schema)+".* TO "+quotedLiteral(backupUser)+"@'%'")
+	execFixture(t, admin, "GRANT SELECT ON "+quotedIdentifier(schema)+".* TO "+quotedLiteral(verifier)+"@'%'")
 	execFixture(t, admin, "GRANT PROCESS, CREATE USER, CONNECTION_ADMIN, SHOW_ROUTINE ON *.* TO "+quotedLiteral(fenceUser)+"@'%'")
 	execFixture(t, admin, "GRANT SELECT, CREATE VIEW, SHOW VIEW, DROP, TRIGGER, EVENT ON "+quotedIdentifier(schema)+".* TO "+quotedLiteral(fenceUser)+"@'%'")
 	execFixture(t, admin, "GRANT SELECT ON mysql.user TO "+quotedLiteral(fenceUser)+"@'%'")
@@ -84,7 +86,7 @@ func TestMaintenanceMySQLBackupRestore(t *testing.T) {
 	dbCriteria := configuration{ServerUUID: server, MLMDServerUUID: server, RetentionSeconds: 3600}
 	for key, account := range map[string]struct{ user, database string }{
 		"mysql-fence-dsn": {fenceUser, schema}, "mysql-backup-dsn": {backupUser, schema},
-		"mlmd-reader-dsn": {reader, metadata}, "writer-dsn": {writer, schema},
+		"mlmd-reader-dsn": {reader, metadata}, "writer-dsn": {writer, schema}, "mysql-dsn": {verifier, schema},
 	} {
 		target := cfg.Clone()
 		target.User, target.Passwd, target.DBName = account.user, fixturePassword, account.database
@@ -161,7 +163,12 @@ func TestMaintenanceMySQLBackupRestore(t *testing.T) {
 		return op.execute(ctx, action)
 	}
 
-	report, err := execute("check")
+	report, err := execute("backup-readiness")
+	require.NoError(t, err)
+	require.Equal(t, "backup-ready", report.Status)
+	require.Nil(t, report.Artifact)
+
+	report, err = execute("check")
 	require.NoError(t, err)
 	require.Equal(t, "prepared", report.Status)
 	require.NotNil(t, report.Artifact)
@@ -202,12 +209,43 @@ func TestMaintenanceMySQLBackupRestore(t *testing.T) {
 	require.Equal(t, "backed-up", report.Status)
 	require.NotNil(t, report.Artifact)
 	require.True(t, report.Artifact.valid())
-	body, err := store.get(ctx, "mlmd/"+opts.DatabaseIdentity+"/"+opts.Attempt+"/backup.sql", report.Artifact.VersionID)
+	opts.backup = *report.Artifact
+	if realStorage {
+		report, err := execute("verify-backup")
+		require.NoError(t, err)
+		require.Equal(t, "backup-verified", report.Status)
+
+		report, err = execute("verify-database")
+		require.NoError(t, err)
+		require.Equal(t, "database-verified", report.Status)
+
+		t.Run("rejects insufficient stored retention", func(t *testing.T) {
+			profile, err := os.ReadFile(filepath.Join(directory, "profile.json"))
+			require.NoError(t, err)
+			minimumRetention := opts.minimumRetention
+			t.Cleanup(func() {
+				opts.minimumRetention = minimumRetention
+				writeFixture(t, directory, "profile.json", profile)
+			})
+
+			// Set a valid requirement for future artifacts that is longer
+			// than the existing versions' retention.
+			opts.minimumRetention = 2 * time.Duration(dbCriteria.RetentionSeconds) * time.Second
+			verificationProfile := dbCriteria
+			verificationProfile.RetentionSeconds *= 3
+			data, err := json.Marshal(verificationProfile)
+			require.NoError(t, err)
+			writeFixture(t, directory, "profile.json", data)
+			_, err = execute("verify-backup")
+			require.ErrorContains(t, err, "could not verify artifact retention")
+		})
+	}
+	body, err := store.get(ctx, "mlmd/"+opts.DatabaseIdentity+"/"+opts.Attempt+"/backup.sql", opts.backup.VersionID)
 	require.NoError(t, err)
 	backup, err := io.ReadAll(body)
 	require.NoError(t, err)
 	require.NoError(t, body.Close())
-	require.Equal(t, report.Artifact.Digest, digest(backup))
+	require.Equal(t, opts.backup.Digest, digest(backup))
 	require.NotContains(t, string(backup), fenceView)
 
 	// Restore precisely the version the executor produced into a clean schema.
@@ -233,6 +271,8 @@ func TestMaintenanceMySQLBackupRestore(t *testing.T) {
 	require.Equal(t, "restored", report.Status)
 	require.NoError(t, legacy.PingContext(ctx))
 	var locked string
+	require.NoError(t, admin.QueryRowContext(ctx, "SELECT account_locked FROM mysql.user WHERE User=? AND Host='%'", writer).Scan(&locked))
+	require.Equal(t, "N", locked, "unlock the host account that was unlocked before fencing")
 	require.NoError(t, admin.QueryRowContext(ctx, "SELECT account_locked FROM mysql.user WHERE User=? AND Host='192.0.2.1'", writer).Scan(&locked))
 	require.Equal(t, "Y", locked, "keep an originally locked host account locked")
 	_, err = execute("restore-fence")
@@ -271,7 +311,8 @@ func qualificationArgs(action string, opts options) []string {
 		"--api=" + opts.API, "--api-uid=" + opts.APIUID, "--scheduler=" + opts.Scheduler, "--scheduler-uid=" + opts.SchedulerUID,
 		"--legacy-writer=" + opts.LegacyWriter, "--mlmd-reader=" + opts.MLMDReader, "--mlmd-database-identity=" + opts.MLMDIdentity,
 		"--minimum-retention=" + opts.minimumRetention.String(), "--snapshot-version=" + opts.snapshot.VersionID,
-		"--snapshot-sha256=" + opts.snapshot.Digest,
+		"--snapshot-sha256=" + opts.snapshot.Digest, "--backup-version=" + opts.backup.VersionID,
+		"--backup-sha256=" + opts.backup.Digest,
 	}
 }
 

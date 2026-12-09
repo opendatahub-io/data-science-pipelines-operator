@@ -1834,6 +1834,8 @@ spec:
                       dspaUID:
                         type: string
                       freshCandidate:
+                        description: FreshCandidate mirrors the status field for compatibility
+                          with older controllers.
                         type: boolean
                       id:
                         type: string
@@ -1881,6 +1883,11 @@ spec:
                             - name
                             type: object
                           migrationSecretUID:
+                            type: string
+                          reopenDeadline:
+                            description: ReopenDeadline bounds public Route verification,
+                              including Job creation and result observation.
+                            format: date-time
                             type: string
                           runtimeSecretUID:
                             type: string
@@ -1995,6 +2002,10 @@ spec:
                     description: FailedPrewriteProfileUID blocks automatic retries
                       after pre-write rollback.
                     type: string
+                  freshCandidate:
+                    description: FreshCandidate preserves eligibility to accept a
+                      fresh schema across preflight attempts.
+                    type: boolean
                   legacyAPIServing:
                     type: boolean
                   maintenanceActive:

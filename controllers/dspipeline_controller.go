@@ -368,14 +368,17 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return r.reconcileDSPADeletion(ctx, dspa, log)
 	}
 
-	if util.DSPAWithSupportedDSPVersion(dspa) && !controllerutil.ContainsFinalizer(dspa, finalizerName) {
+	supported := util.DSPAWithSupportedDSPVersion(dspa)
+	if supported && !controllerutil.ContainsFinalizer(dspa, finalizerName) {
 		controllerutil.AddFinalizer(dspa, finalizerName)
 		if err := r.Update(ctx, dspa); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
+	upgrade := dspa.Status.MLMDUpgrade
+	activeCutover := upgrade != nil && upgrade.Phase != dspav1.MLMDUpgradeComplete && mlmdCutoverStarted(upgrade.Attempt)
 	var resyncRBAC bool
-	if state := dspa.Status.MLMDUpgrade; state == nil || !mlmdCutoverStarted(state.Attempt) || state.Phase == dspav1.MLMDUpgradeComplete {
+	if supported && !activeCutover {
 		stage, err := r.mlmdRBACStage(ctx, dspa)
 		if err != nil {
 			log.Error(err, "Cannot determine the release MLMD RBAC rollout stage")
@@ -397,16 +400,21 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			}
 		}
 	}
-	if result, held, err := r.reconcileMLMDUpgrade(ctx, dspa); held || err != nil {
-		return result, err
+	// A committed cutover retains ownership of recovery when the DSPA version changes.
+	if supported || activeCutover {
+		if result, held, err := r.reconcileMLMDUpgrade(ctx, dspa); held || err != nil {
+			return result, err
+		}
 	}
 
 	params := &DSPAParams{
 		WebhookAnnotations: r.WebhookAnnotations,
 	}
-	params.MLMDRuntimeDB, err = r.mlmdRuntimeDatabase(ctx, dspa)
-	if err != nil {
-		return ctrl.Result{}, err
+	if supported {
+		params.MLMDRuntimeDB, err = r.mlmdRuntimeDatabase(ctx, dspa)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	params.ResolveMLflowEndpoint = r.retrieveMLflowEndpointCached
 	reader := r.APIReader
@@ -438,7 +446,7 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		r.PublishMetrics(dspa, metricsMap)
 	}()
 
-	if !util.DSPAWithSupportedDSPVersion(dspa) {
+	if !supported {
 		err1 := fmt.Errorf("unsupported DSP version %s detected. Please manually remove "+
 			"this DSP resource and re-apply with a supported version field set", dspa.Spec.DSPVersion)
 		dspaStatus.SetDatabaseNotReady(err1, config.UnsupportedVersion)

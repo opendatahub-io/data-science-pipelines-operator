@@ -110,7 +110,7 @@ func run(ctx context.Context, args []string) error {
 		return verifyTargetDatabase(ctx, args[1:])
 	}
 	switch action {
-	case "check", "fence", "backup", "verify-backup", "verify-database", "restore-fence":
+	case "check", "backup-readiness", "fence", "backup", "verify-backup", "verify-database", "restore-fence":
 	default:
 		return errors.New("unrecognized maintenance action")
 	}
@@ -149,7 +149,7 @@ func run(ctx context.Context, args []string) error {
 			return errors.New("invalid maintenance identity")
 		}
 	}
-	if action != "check" && action != "verify-database" && !opts.snapshot.valid() {
+	if action != "check" && action != "backup-readiness" && action != "verify-database" && !opts.snapshot.valid() {
 		return errors.New("the original fence snapshot is required")
 	}
 
@@ -182,6 +182,9 @@ func (op *maintenance) execute(ctx context.Context, action string) (result, erro
 	var err error
 	report := result{Version: 1, AttemptID: op.Attempt, DatabaseIdentity: op.DatabaseIdentity}
 	switch action {
+	case "backup-readiness":
+		_, err = op.verifyReadiness(ctx)
+		report.Status = "backup-ready"
 	case "check":
 		report.Artifact, err = op.prepare(ctx)
 		report.Status = "prepared"

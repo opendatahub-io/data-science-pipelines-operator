@@ -6,11 +6,13 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	mf "github.com/manifestival/manifestival"
 	dspav1 "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
@@ -25,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -46,6 +49,12 @@ const (
 	mlmdCloseFailedReopen       = "ClosingUnverifiedAccess"
 	mlmdCleanupTarget           = "CleaningUpValidation"
 )
+
+// Allow for the three-minute probe Job plus scheduling and router convergence.
+const mlmdReopenVerificationBudget = 5 * time.Minute
+const mlmdReopenVerificationExpired = "ReopenVerificationExpired"
+
+var errMLMDTargetImageMismatch = errors.New("target workload does not match the qualified images")
 
 func mlmdCandidateName(attempt *dspav1.MLMDUpgradeAttempt) string {
 	return "mlmd-candidate-" + attempt.ID
@@ -269,40 +278,83 @@ func (r *DSPAReconciler) stageMLMDAPI(ctx context.Context, dspa *dspav1.DataScie
 	return r.Patch(ctx, source, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
-func (r *DSPAReconciler) mlmdTargetPod(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, deployment *appsv1.Deployment, attempt *dspav1.MLMDUpgradeAttempt) (string, error) {
-	if deployment.Status.ObservedGeneration < deployment.Generation || !legacyAPIServingReplicas(deployment) ||
-		apiDeploymentUsesMLMD(deployment) || mlmdDeploymentImage(deployment) != attempt.TargetImage {
-		return "", nil
+func (r *DSPAReconciler) mlmdTargetPod(ctx context.Context, deployment *appsv1.Deployment, attempt *dspav1.MLMDUpgradeAttempt, inputs *mlmdPostwriteInputs) (string, error) {
+	data := inputs.profile.config.Data
+	matchesAPI := func(spec corev1.PodSpec) bool {
+		env := mlmdLiteralEnv(spec.Containers, mlmdAPIContainer)
+		return mlmdSameImageDigest(env["V2_DRIVER_IMAGE"], data["driverImage"]) &&
+			mlmdSameImageDigest(env["V2_LAUNCHER_IMAGE"], data["launcherImage"]) &&
+			mlmdSameImageDigest(mlmdContainerImage(spec.InitContainers, "verify-mlmd-egress"), data["image"])
+	}
+	if apiDeploymentUsesMLMD(deployment) || !matchesAPI(deployment.Spec.Template.Spec) {
+		return "", errMLMDTargetImageMismatch
+	}
+	return r.mlmdReadyTargetPod(ctx, deployment, mlmdAPIContainer, attempt.TargetImage, matchesAPI, func(pod *corev1.Pod) bool {
+		return slices.ContainsFunc(pod.Status.InitContainerStatuses, func(status corev1.ContainerStatus) bool {
+			return status.Name == "verify-mlmd-egress" && status.State.Terminated != nil && status.State.Terminated.ExitCode == 0
+		})
+	})
+}
+
+func (r *DSPAReconciler) mlmdReadyTargetPod(ctx context.Context, deployment *appsv1.Deployment, container, image string, matchesPodImages func(corev1.PodSpec) bool, verifyReady func(*corev1.Pod) bool) (string, error) {
+	if !mlmdSameImageDigest(mlmdContainerImage(deployment.Spec.Template.Spec.Containers, container), image) {
+		return "", errMLMDTargetImageMismatch
+	}
+	const revisionAnnotation = "deployment.kubernetes.io/revision"
+	revision := deployment.Annotations[revisionAnnotation]
+	rolloutReady := revision != "" && deployment.Status.ObservedGeneration >= deployment.Generation && legacyAPIServingReplicas(deployment)
+	selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
+	if err != nil || selector.Empty() {
+		return "", err
 	}
 	replicaSets := &appsv1.ReplicaSetList{}
-	if err := r.liveReader().List(ctx, replicaSets, client.InNamespace(dspa.Namespace)); err != nil {
+	if err := r.liveReader().List(ctx, replicaSets, client.InNamespace(deployment.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 		return "", err
 	}
-	pods := &corev1.PodList{}
-	if err := r.liveReader().List(ctx, pods, client.InNamespace(dspa.Namespace), client.MatchingLabels(deployment.Spec.Selector.MatchLabels)); err != nil {
-		return "", err
-	}
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		for j := range replicaSets.Items {
-			rs := &replicaSets.Items[j]
-			if pod.DeletionTimestamp != nil || !metav1.IsControlledBy(rs, deployment) || !metav1.IsControlledBy(pod, rs) {
-				continue
-			}
-			isolated := slices.ContainsFunc(pod.Status.InitContainerStatuses, func(status corev1.ContainerStatus) bool {
-				return status.Name == "verify-mlmd-egress" && status.State.Terminated != nil && status.State.Terminated.ExitCode == 0
-			})
-			pinned := slices.ContainsFunc(pod.Status.ContainerStatuses, func(status corev1.ContainerStatus) bool {
-				return status.Name == mlmdAPIContainer && status.ImageID != "" && status.Ready
-			})
-			if isolated && pinned && slices.ContainsFunc(pod.Status.Conditions, func(condition corev1.PodCondition) bool {
-				return condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue
-			}) {
-				return string(pod.UID), nil
-			}
+	owned := make(map[types.UID]*appsv1.ReplicaSet, len(replicaSets.Items))
+	for i := range replicaSets.Items {
+		rs := &replicaSets.Items[i]
+		if metav1.IsControlledBy(rs, deployment) {
+			owned[rs.UID] = rs
 		}
 	}
-	return "", nil
+	pods := &corev1.PodList{}
+	if err := r.liveReader().List(ctx, pods, client.InNamespace(deployment.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return "", err
+	}
+	var podUID string
+	var ready int32
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		owner := metav1.GetControllerOf(pod)
+		if owner == nil || owner.Kind != "ReplicaSet" || owned[owner.UID] == nil || pod.DeletionTimestamp != nil ||
+			!slices.ContainsFunc(pod.Status.Conditions, func(condition corev1.PodCondition) bool {
+				return condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue
+			}) {
+			continue
+		}
+		rs := owned[owner.UID]
+		// The pinned Pod spec and current revision identify the approved image.
+		// The runtime may report a platform-specific digest in ImageID.
+		if !mlmdSameImageDigest(mlmdContainerImage(rs.Spec.Template.Spec.Containers, container), image) ||
+			!mlmdSameImageDigest(mlmdContainerImage(pod.Spec.Containers, container), image) ||
+			(matchesPodImages != nil && !matchesPodImages(pod.Spec)) {
+			return "", errMLMDTargetImageMismatch
+		}
+		if rs.Annotations[revisionAnnotation] != revision ||
+			!slices.ContainsFunc(pod.Status.ContainerStatuses, func(status corev1.ContainerStatus) bool {
+				return status.Name == container && status.ImageID != "" && status.Ready
+			}) || (verifyReady != nil && !verifyReady(pod)) {
+			rolloutReady = false
+			continue
+		}
+		podUID = string(pod.UID)
+		ready++
+	}
+	if !rolloutReady || ready != ptr.Deref(deployment.Spec.Replicas, 1) {
+		return "", nil
+	}
+	return podUID, nil
 }
 
 func legacyAPIServingReplicas(d *appsv1.Deployment) bool {
@@ -310,13 +362,52 @@ func legacyAPIServingReplicas(d *appsv1.Deployment) bool {
 	return desired > 0 && d.Status.UpdatedReplicas == desired && d.Status.ReadyReplicas >= desired
 }
 
-func mlmdDeploymentImage(deployment *appsv1.Deployment) string {
-	for _, container := range deployment.Spec.Template.Spec.Containers {
-		if container.Name == mlmdAPIContainer {
+func mlmdContainerImage(containers []corev1.Container, containerName string) string {
+	for _, container := range containers {
+		if container.Name == containerName {
 			return container.Image
 		}
 	}
 	return ""
+}
+
+func mlmdDeploymentImage(deployment *appsv1.Deployment) string {
+	return mlmdContainerImage(deployment.Spec.Template.Spec.Containers, mlmdAPIContainer)
+}
+
+func (r *DSPAReconciler) mlmdTargetPersistenceReady(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, inputs *mlmdPostwriteInputs) (bool, error) {
+	return r.mlmdTargetOperandReady(ctx, dspa, &dspav1.MLMDUpgradeDeployment{
+		Name: persistenceAgentDefaultResourceNamePrefix + dspa.Name,
+	}, "ds-pipeline-persistenceagent", inputs.profile.config.Data["persistenceImage"])
+}
+
+func (r *DSPAReconciler) readMLMDTargetOperand(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, ref *dspav1.MLMDUpgradeDeployment) (*appsv1.Deployment, error) {
+	deployment := &appsv1.Deployment{}
+	if err := r.liveReader().Get(ctx, client.ObjectKey{Namespace: dspa.Namespace, Name: ref.Name}, deployment); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if !ownedByThisDSPA(deployment, dspa) || deployment.DeletionTimestamp != nil ||
+		(ref.UID != "" && string(deployment.UID) != ref.UID) {
+		return nil, fmt.Errorf("the target runtime Deployment %s changed identity", ref.Name)
+	}
+	return deployment, nil
+}
+
+func (r *DSPAReconciler) mlmdTargetOperandReady(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, ref *dspav1.MLMDUpgradeDeployment, container, image string) (bool, error) {
+	deployment, err := r.readMLMDTargetOperand(ctx, dspa, ref)
+	if err != nil || deployment == nil {
+		return false, err
+	}
+	// Only the scheduler has a recorded UID and is allowed to stay at zero.
+	if ptr.Deref(deployment.Spec.Replicas, 1) == 0 && ref.UID != "" && ref.Replicas == 0 {
+		if deployment.Status.ObservedGeneration < deployment.Generation ||
+			!mlmdSameImageDigest(mlmdContainerImage(deployment.Spec.Template.Spec.Containers, container), image) {
+			return false, nil
+		}
+		return r.mlmdDeploymentPodsStopped(ctx, dspa, deployment)
+	}
+	pod, err := r.mlmdReadyTargetPod(ctx, deployment, container, image, nil, nil)
+	return pod != "", err
 }
 
 func (r *DSPAReconciler) mlmdRuntimeServices(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, attempt *dspav1.MLMDUpgradeAttempt, candidate bool) error {
@@ -386,6 +477,61 @@ func mlmdHistoryMatches(result *mlmdDrainCheckResult, status, expected string) b
 	}) && result.Digest == expected
 }
 
+func mlmdReopenVerificationElapsed(checkpoint *dspav1.MLMDPostwriteCheckpoint) bool {
+	return checkpoint.ReopenDeadline != nil && !time.Now().Before(checkpoint.ReopenDeadline.Time)
+}
+
+func expireMLMDReopenVerification(status *dspav1.MLMDUpgradeStatus) {
+	status.Attempt.Step = mlmdCloseFailedReopen
+	status.Attempt.Postwrite.Check = nil
+	status.Reason = mlmdReopenVerificationExpired
+	status.Message = "Public Route verification timed out. Returning the Route to maintenance for forward recovery."
+}
+
+func (r *DSPAReconciler) closeMLMDReopenedAccess(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, status *dspav1.MLMDUpgradeStatus) error {
+	attempt := status.Attempt
+	snapshot, err := r.readMLMDDrainSnapshot(ctx, dspa, attempt)
+	if err != nil {
+		return err
+	}
+	route, err := r.liveMLMDRoute(ctx, dspa)
+	if err != nil {
+		return err
+	}
+	maintenance := mlmdMaintenanceBackend(dspa)
+	alreadyInMaintenance := equality.Semantic.DeepEqual(mlmdRouteCurrentBackend(route), maintenance)
+	if err := r.patchMLMDRouteBackend(ctx, route, snapshot.RouteUID, snapshot.Host, snapshot.Original, maintenance); err != nil {
+		return err
+	}
+	if !alreadyInMaintenance || !status.MaintenanceActive {
+		status.MaintenanceActive = true
+		status.Message = "The public Route is in maintenance. Restoring submission restrictions for forward recovery."
+	}
+	writeErr := r.reconcileMLMDWriteBinding(ctx, dspa, true)
+	scheduleErr := r.applyMLMDLegacyScheduleRestriction(ctx, dspa, snapshot, false)
+	stopped, scaleErr := r.reconcileMLMDDeploymentScale(ctx, dspa, attempt.Scheduler, 0)
+	// Admission applies to the entire namespace. Route closure and DSPA-scoped
+	// restrictions are safe even when the namespace is no longer dedicated.
+	dedicated, scopeErr := r.mlmdHasDedicatedNamespace(ctx, dspa)
+	if scopeErr != nil || !dedicated {
+		if scopeErr == nil {
+			status.Message = "The public Route is in maintenance. A dedicated DSPA namespace is required to restore admission restrictions."
+		}
+		return errors.Join(writeErr, scheduleErr, scaleErr, scopeErr)
+	}
+	guarded, admissionErr := r.reconcileMLMDAdmission(ctx, dspa, attempt, true)
+	if err := errors.Join(writeErr, scheduleErr, scaleErr, admissionErr); err != nil || !stopped || !guarded {
+		return err
+	}
+	if status.Reason == mlmdReopenVerificationExpired {
+		status.Message = "Public Route verification timed out. Maintenance and submission restrictions are active for forward recovery."
+	} else {
+		status.Reason = "TargetValidationFailed"
+		status.Message = "Public access or the target image could not be verified. The target remains available only to qualified runtime callers."
+	}
+	return nil
+}
+
 func (r *DSPAReconciler) reconcileMLMDTarget(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, status *dspav1.MLMDUpgradeStatus, inputs *mlmdPostwriteInputs) (ctrl.Result, bool, error) {
 	poll := ctrl.Result{RequeueAfter: mlmdPollInterval}
 	if err := r.advanceMLMDTarget(ctx, dspa, status, inputs); err != nil {
@@ -416,7 +562,7 @@ func (r *DSPAReconciler) advanceMLMDTarget(ctx context.Context, dspa *dspav1.Dat
 	}
 	currentRoute := mlmdRouteCurrentBackend(route)
 	inMaintenance := equality.Semantic.DeepEqual(currentRoute, mlmdMaintenanceBackend(dspa))
-	opening := attempt.Step == mlmdVerifyReopened || attempt.Step == mlmdCloseFailedReopen || attempt.Step == mlmdCleanupTarget
+	opening := attempt.Step == mlmdVerifyReopened || attempt.Step == mlmdCleanupTarget
 	if !inMaintenance && (!opening || !equality.Semantic.DeepEqual(currentRoute, snapshot.Original)) {
 		return fmt.Errorf("the protected cutover Route changed")
 	}
@@ -500,7 +646,7 @@ func (r *DSPAReconciler) advanceMLMDTarget(ctx context.Context, dspa *dspav1.Dat
 				return err
 			}
 		}
-		pod, err := r.mlmdTargetPod(ctx, dspa, candidate, attempt)
+		pod, err := r.mlmdTargetPod(ctx, candidate, attempt, inputs)
 		if err != nil || pod == "" || (attempt.Step == mlmdCheckRestarted && pod == checkpoint.CandidatePodUID) {
 			return err
 		}
@@ -526,10 +672,18 @@ func (r *DSPAReconciler) advanceMLMDTarget(ctx context.Context, dspa *dspav1.Dat
 		}
 		advance(mlmdCheckRestarted)
 	case mlmdRunSmoke:
+		pod, err := r.mlmdTargetPod(ctx, candidate, attempt, inputs)
+		if err != nil || pod == "" {
+			return err
+		}
 		if err := r.mlmdRuntimeServices(ctx, dspa, attempt, true); err != nil {
 			return err
 		}
 		if err := r.stageMLMDPersistence(ctx, dspa, attempt, inputs); err != nil {
+			return err
+		}
+		ready, err := r.mlmdTargetPersistenceReady(ctx, dspa, inputs)
+		if err != nil || !ready {
 			return err
 		}
 		result, err := r.mlmdProbe(ctx, dspa, attempt, &checkpoint.Check, inputs, "smoke", "smoke", mlmdServiceHTTPS(candidateName, dspa.Namespace))
@@ -586,7 +740,7 @@ func (r *DSPAReconciler) advanceMLMDTarget(ctx context.Context, dspa *dspav1.Dat
 		if err := r.stageMLMDTargetScheduler(ctx, dspa, attempt, inputs); err != nil {
 			return err
 		}
-		pod, err := r.mlmdTargetPod(ctx, dspa, source, attempt)
+		pod, err := r.mlmdTargetPod(ctx, source, attempt, inputs)
 		if err != nil || pod == "" {
 			return err
 		}
@@ -600,6 +754,20 @@ func (r *DSPAReconciler) advanceMLMDTarget(ctx context.Context, dspa *dspav1.Dat
 		}
 		advance(mlmdCheckCanonicalSchedules)
 	case mlmdReopenScheduler:
+		if attempt.Scheduler.UID == "" {
+			return fmt.Errorf("the target scheduler Deployment UID is missing")
+		}
+		scheduler, err := r.readMLMDTargetOperand(ctx, dspa, attempt.Scheduler)
+		if err != nil || scheduler == nil {
+			return err
+		}
+		if !mlmdSameImageDigest(mlmdContainerImage(scheduler.Spec.Template.Spec.Containers, "ds-pipeline-scheduledworkflow"), inputs.profile.config.Data["schedulerImage"]) {
+			hold("The scheduler template must use the qualified image before scheduling can resume.")
+			return nil
+		}
+		if scheduler.Status.ObservedGeneration < scheduler.Generation {
+			return nil
+		}
 		guarded, err := r.reconcileMLMDTargetAdmission(ctx, dspa, attempt, true)
 		if err != nil || !guarded {
 			return err
@@ -607,7 +775,7 @@ func (r *DSPAReconciler) advanceMLMDTarget(ctx context.Context, dspa *dspav1.Dat
 		if err := r.applyMLMDLegacyScheduleRestriction(ctx, dspa, snapshot, true); err != nil {
 			return err
 		}
-		ready, err := r.reconcileMLMDDeploymentScale(ctx, dspa, attempt.Scheduler, attempt.Scheduler.Replicas)
+		ready, err := r.scaleMLMDDeployment(ctx, dspa, scheduler, attempt.Scheduler.Replicas, attempt.Scheduler.Replicas)
 		if err != nil || !ready {
 			return err
 		}
@@ -623,58 +791,74 @@ func (r *DSPAReconciler) advanceMLMDTarget(ctx context.Context, dspa *dspav1.Dat
 		}
 		advance(mlmdVerifyReopened)
 	case mlmdVerifyReopened:
-		pod, err := r.mlmdTargetPod(ctx, dspa, source, attempt)
-		if err != nil || pod == "" {
-			return err
+		if string(route.UID) != snapshot.RouteUID || route.Spec.Host != snapshot.Host {
+			return fmt.Errorf("DSPA Route identity changed during reopening")
 		}
-		ready, err := r.reconcileMLMDDeploymentScale(ctx, dspa, attempt.Scheduler, attempt.Scheduler.Replicas)
-		if err != nil || !ready {
-			return err
+		status.MaintenanceActive = inMaintenance
+		if inMaintenance && checkpoint.Check != nil {
+			advance(mlmdCloseFailedReopen)
+			return nil
 		}
-		if checkpoint.Check == nil {
+		pod, err := r.mlmdTargetPod(ctx, source, attempt, inputs)
+		if inMaintenance {
+			if err != nil || pod == "" {
+				return err
+			}
+			ready, err := r.reconcileMLMDDeploymentScale(ctx, dspa, attempt.Scheduler, attempt.Scheduler.Replicas)
+			if err != nil || !ready {
+				return err
+			}
+			ready, err = r.mlmdTargetPersistenceReady(ctx, dspa, inputs)
+			if err != nil || !ready {
+				return err
+			}
+			ready, err = r.mlmdTargetOperandReady(ctx, dspa, attempt.Scheduler, "ds-pipeline-scheduledworkflow", inputs.profile.config.Data["schedulerImage"])
+			if err != nil || !ready {
+				return err
+			}
+			if checkpoint.ReopenDeadline == nil {
+				checkpoint.ReopenDeadline = ptr.To(metav1.NewTime(time.Now().Add(mlmdReopenVerificationBudget)))
+				return nil
+			}
+			if mlmdReopenVerificationElapsed(checkpoint) {
+				expireMLMDReopenVerification(status)
+				return nil
+			}
 			if err := r.reconcileMLMDWriteBinding(ctx, dspa, false); err != nil {
 				return err
 			}
 			if err := r.removeMLMDAdmission(ctx, dspa, attempt); err != nil {
 				return err
 			}
+			if mlmdReopenVerificationElapsed(checkpoint) {
+				expireMLMDReopenVerification(status)
+				return nil
+			}
 			if err := r.patchMLMDRouteBackend(ctx, route, snapshot.RouteUID, snapshot.Host, mlmdMaintenanceBackend(dspa), snapshot.Original); err != nil {
 				return err
 			}
-			status.MaintenanceActive = false
-		} else if inMaintenance {
+		} else if errors.Is(err, errMLMDTargetImageMismatch) {
 			advance(mlmdCloseFailedReopen)
+			status.Message = "The public API image no longer matches the qualified target. Returning the Route to maintenance."
 			return nil
 		}
+		// Once public, let the authenticated probe run through transient rollouts
+		// or observation errors. The image gate already passed before opening.
+		status.MaintenanceActive = false
 		result, err := r.mlmdProbe(ctx, dspa, attempt, &checkpoint.Check, inputs, "reopened", "reopened", snapshot.Host)
 		if err != nil || result == nil {
 			return err
+		}
+		if mlmdReopenVerificationElapsed(checkpoint) {
+			expireMLMDReopenVerification(status)
+			return nil
 		}
 		if !mlmdHistoryMatches(result, "reopened", attempt.Drain.HistoricalDigest) {
 			advance(mlmdCloseFailedReopen)
 			return nil
 		}
+		checkpoint.ReopenDeadline = nil
 		advance(mlmdCleanupTarget)
-	case mlmdCloseFailedReopen:
-		if err := r.patchMLMDRouteBackend(ctx, route, snapshot.RouteUID, snapshot.Host, snapshot.Original, mlmdMaintenanceBackend(dspa)); err != nil {
-			return err
-		}
-		if err := r.reconcileMLMDWriteBinding(ctx, dspa, true); err != nil {
-			return err
-		}
-		guarded, err := r.reconcileMLMDAdmission(ctx, dspa, attempt, true)
-		if err != nil || !guarded {
-			return err
-		}
-		if err := r.applyMLMDLegacyScheduleRestriction(ctx, dspa, snapshot, false); err != nil {
-			return err
-		}
-		ready, err := r.reconcileMLMDDeploymentScale(ctx, dspa, attempt.Scheduler, 0)
-		if err != nil || !ready {
-			return err
-		}
-		status.MaintenanceActive = true
-		hold("Authenticated public access could not be verified. The target remains available only to qualified runtime callers.")
 	case mlmdCleanupTarget:
 		if inMaintenance {
 			return fmt.Errorf("the verified Route returned to maintenance during cutover cleanup")
