@@ -6,7 +6,7 @@ DSPO holds a detected legacy DSPA on its existing operands while it runs read-on
 
 The managed path keeps the existing DSPA, Service, Deployment, and bound PVC. Qualify the exact bundled MariaDB image and the resulting backup and restore before enabling cutover. Maintenance supports qualified MariaDB 10.5.2 or newer in the 10.5 series and MariaDB 10.11. Both require InnoDB pages of at least 16 KiB. DSPO does not upgrade the database engine as part of this workflow.
 
-Set `managedDatabaseImage` in the protected preparation ConfigMap to the digest-pinned reference in the managed Deployment. For a multi-platform image, set `managedDatabaseRuntimeDigests` to the whitespace-separated, release-verified child manifest digests for supported platforms. Verify the digest relationship using the pinned registry index during qualification. For a single-manifest image, leave that field empty. DSPO verifies the running pods and binds the approved digest set to the live Service, Deployment, bound PVC, and upgrade attempt. Keep the effective managed MariaDB image in ordinary DSPO reconciliation pinned to the same digest.
+DSPO discovers the Deployment image and platform manifests for generated profiles. For an administrator-managed profile, set `managedDatabaseImage` in the protected preparation ConfigMap to the digest-pinned reference in the managed Deployment. For a multi-platform image, set `managedDatabaseRuntimeDigests` to the whitespace-separated, release-verified child manifest digests for supported platforms. Verify the digest relationship using the pinned registry index during qualification. For a single-manifest image, leave that field empty. DSPO verifies the running pods and binds the approved digest set to the live Service, Deployment, bound PVC, and upgrade attempt. Keep the effective managed MariaDB image in ordinary DSPO reconciliation pinned to the same digest.
 
 Source preflight can run with the legacy exec readiness probe. After preflight and drain qualification, DSPO switches the existing Deployment to TCP readiness before it starts maintenance. The bundled Deployment uses the Recreate strategy for its PVC, so this probe change can briefly interrupt database connections. DSPO waits for the rollout and the Service endpoints before continuing. The TCP probe keeps the database available to authorized workloads after the legacy writer is fenced.
 
@@ -18,7 +18,15 @@ If the CLI cannot measure the legacy tasks table's allocation independently, add
 
 ## Prepare a DSPA
 
-In the DSPO operator namespace, create an administrator-owned ConfigMap named `mlmd-upgrade-<DSPA UID>`. The UID binds the profile to one installation even if a DSPA is recreated with the same name.
+For an existing managed MariaDB DSPA, DSPO creates the `mlmd-upgrade-<DSPA UID>` ConfigMap in its own namespace and records the source and target images and freshly measured capacity. The UID binds the profile to one installation even if a DSPA is recreated with the same name. DSPO also accepts existing administrator-managed preparation profiles. External databases still use administrator-managed profiles.
+
+For the bundled MariaDB with KFP and MLMD on the same server, DSPO creates the immutable `mlmd-preflight-<DSPA UID>` Secret in its own namespace. It provisions a dedicated TLS-only account over the verified MariaDB pod’s local administrative socket. DSPO grants SELECT on the KFP and MLMD schemas and PROCESS for InnoDB tablespace metadata. It verifies the new login against the managed Service DNS name and the OpenShift service CA. Retries reuse the same account and password, and DSPO removes its account on DSPA deletion when the bound database is still present.
+
+For a custom MariaDB image, a separate source server, or a database without local administrative access, supply the immutable Secret with `mysql-dsn` and, if needed, `mlmd-mysql-dsn` and `ca.crt`. DSPO can use an existing dedicated read-only account. It preserves pre-existing Secrets and reports `PreflightCredentialsUnavailable` when it cannot provision or verify access.
+
+DSPO measures available bytes on the PVC-backed MariaDB data mount. Source preflight remains read-only and the legacy API keeps serving. DSPO leaves the preparation ConfigMap stable during drain and collects a fresh budget before authorizing migration writes. The migration CLI uses the refreshed budget before writing.
+
+Administrator-managed profiles use these fields.
 
 | ConfigMap data key | Value |
 | --- | --- |

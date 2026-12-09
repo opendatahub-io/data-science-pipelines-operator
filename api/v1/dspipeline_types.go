@@ -705,6 +705,9 @@ type MLMDPostwriteCheckpoint struct {
 	SmokeJobUID        string              `json:"smokeJobUID,omitempty"`
 	Check              *MLMDUpgradeJob     `json:"check,omitempty"`
 	ApprovedInputs     *MLMDApprovedInputs `json:"approvedInputs,omitempty"`
+	// The final disk budget is refreshed after fencing for generated preparations.
+	AvailableBytes    uint64 `json:"availableBytes,omitempty"`
+	MLMDDatabaseBytes uint64 `json:"mlmdDatabaseBytes,omitempty"`
 	// ReopenDeadline bounds public Route verification, including Job creation and result observation.
 	ReopenDeadline *metav1.Time `json:"reopenDeadline,omitempty"`
 	// RuntimeCredential is the current replacement credential after cutover.

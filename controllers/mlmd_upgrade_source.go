@@ -124,6 +124,21 @@ func (r *DSPAReconciler) mlmdDeploymentUsesImage(ctx context.Context, api *appsv
 }
 
 func (r *DSPAReconciler) mlmdDeploymentImagePods(ctx context.Context, api *appsv1.Deployment, containerName string, digests []string) ([]types.UID, error) {
+	pods, err := r.liveMLMDDeploymentPods(ctx, api)
+	if err != nil || len(pods) == 0 {
+		return nil, err
+	}
+	ready := make([]types.UID, 0, len(pods))
+	for i := range pods {
+		if !podContainerUsesDigest(&pods[i], containerName, digests...) {
+			return nil, nil
+		}
+		ready = append(ready, pods[i].UID)
+	}
+	return ready, nil
+}
+
+func (r *DSPAReconciler) liveMLMDDeploymentPods(ctx context.Context, api *appsv1.Deployment) ([]corev1.Pod, error) {
 	reader := r.liveReader()
 	selector, err := metav1.LabelSelectorAsSelector(api.Spec.Selector)
 	if err != nil || selector.Empty() {
@@ -137,7 +152,7 @@ func (r *DSPAReconciler) mlmdDeploymentImagePods(ctx context.Context, api *appsv
 	if err := reader.List(ctx, pods, client.InNamespace(api.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 		return nil, err
 	}
-	var ready []types.UID
+	var live []corev1.Pod
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if pod.DeletionTimestamp != nil {
@@ -151,21 +166,22 @@ func (r *DSPAReconciler) mlmdDeploymentImagePods(ctx context.Context, api *appsv
 				break
 			}
 		}
-		if !owned {
-			continue
+		if owned {
+			live = append(live, *pod)
 		}
-		if !podContainerUsesDigest(pod, containerName, digests...) {
-			return nil, nil
-		}
-		ready = append(ready, pod.UID)
 	}
-	if len(ready) < int(ptr.Deref(api.Spec.Replicas, 1)) {
+	if len(live) < int(ptr.Deref(api.Spec.Replicas, 1)) {
 		return nil, nil
 	}
-	return ready, nil
+	return live, nil
 }
 
 func podContainerUsesDigest(pod *corev1.Pod, containerName string, digests ...string) bool {
+	digest := readyMLMDContainerDigest(pod, containerName)
+	return digest != "" && slices.Contains(digests, digest)
+}
+
+func readyMLMDContainerDigest(pod *corev1.Pod, containerName string) string {
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name != containerName || !status.Ready {
 			continue
@@ -177,7 +193,7 @@ func podContainerUsesDigest(pod *corev1.Pod, containerName string, digests ...st
 				actual = withoutScheme
 			}
 		}
-		return slices.Contains(digests, actual)
+		return actual
 	}
-	return false
+	return ""
 }

@@ -48,6 +48,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -88,6 +89,7 @@ type DSPAReconciler struct {
 	mlflowEndpointCache    map[string]mlflowEndpointCacheEntry
 	mlflowEndpointCacheMu  sync.RWMutex
 	mlmdPreflightMu        sync.Mutex
+	mlmdRESTConfig         *rest.Config
 }
 
 type mlflowEndpointCacheEntry struct {
@@ -808,6 +810,9 @@ func (r *DSPAReconciler) reconcileDSPADeletion(ctx context.Context, dspa *dspav1
 			}
 		}
 	}
+	if err := r.deleteManagedMLMDPreparation(ctx, dspa); err != nil {
+		return ctrl.Result{}, err
+	}
 	params := &DSPAParams{Name: dspa.Name, Namespace: dspa.Namespace, DSPONamespace: os.Getenv("DSPO_NAMESPACE")}
 	if err := r.deleteAPIServerMetricsResources(ctx, dspa); err != nil {
 		return ctrl.Result{}, err
@@ -1020,6 +1025,7 @@ func (r *DSPAReconciler) GetComponents(ctx context.Context, dspa *dspav1.DataSci
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *DSPAReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.mlmdRESTConfig = mgr.GetConfig()
 	if r.ManifestFetcher == nil {
 		r.ManifestFetcher = NewOCIManifestFetcher(r.Log, r.AllowedRegistries)
 	}

@@ -1887,6 +1887,11 @@ spec:
                           authorizedAt:
                             format: date-time
                             type: string
+                          availableBytes:
+                            description: The final disk budget is refreshed after
+                              fencing for generated preparations.
+                            format: int64
+                            type: integer
                           candidatePodUID:
                             type: string
                           candidateUID:
@@ -1914,6 +1919,9 @@ spec:
                             type: object
                           migrationSecretUID:
                             type: string
+                          mlmdDatabaseBytes:
+                            format: int64
+                            type: integer
                           reopenDeadline:
                             description: ReopenDeadline bounds public Route verification,
                               including Job creation and result observation.

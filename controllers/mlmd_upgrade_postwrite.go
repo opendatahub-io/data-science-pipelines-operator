@@ -254,6 +254,12 @@ func (r *DSPAReconciler) readMLMDPostwriteInputs(ctx context.Context, dspa *dspa
 	inputs.address = prepared.Data["mlmdAddress"]
 	inputs.availableBytes, _ = strconv.ParseUint(prepared.Data["availableBytes"], 10, 64)
 	inputs.sourceBytes, _ = strconv.ParseUint(prepared.Data["mlmdDatabaseBytes"], 10, 64)
+	if attempt.Postwrite != nil && managedMLMDPreparationFor(prepared, dspa) {
+		inputs.availableBytes, inputs.sourceBytes = attempt.Postwrite.AvailableBytes, attempt.Postwrite.MLMDDatabaseBytes
+		if inputs.availableBytes == 0 || inputs.sourceBytes == 0 {
+			return nil, errors.New("missing authorized managed database capacity measurements")
+		}
+	}
 	inputs.legacyTasksBytes, err = mlmdLegacyTasksBytes(prepared.Data)
 	if err != nil {
 		return nil, nil
@@ -333,6 +339,10 @@ func mlmdAuthorizeWrites(dspa *dspav1.DataSciencePipelinesApplication, now time.
 		RuntimeSecretUID:   string(inputs.runtime.UID),
 		ApprovedInputs:     approved,
 	}
+	if managedMLMDPreparationFor(inputs.preparation, dspa) {
+		next.Attempt.Postwrite.AvailableBytes = inputs.availableBytes
+		next.Attempt.Postwrite.MLMDDatabaseBytes = inputs.sourceBytes
+	}
 	next.Phase, next.Attempt.Step = dspav1.MLMDUpgradeMigrating, mlmdMigrating
 	next.Reason, next.Message = mlmdMigrating, "Migration writes are authorized. Waiting for the pinned migration Job."
 	return next, nil
@@ -365,6 +375,25 @@ func (r *DSPAReconciler) reconcileMLMDWriteAuthorization(ctx context.Context, ds
 	if result.Status != "fenced" {
 		mlmdBeginPrewriteRestore(status)
 		return nil
+	}
+	if managedMLMDPreparationFor(inputs.preparation, dspa) {
+		api := &appsv1.Deployment{}
+		if err := r.liveReader().Get(ctx, client.ObjectKey{Namespace: dspa.Namespace, Name: attempt.SourceAPI.Name}, api); err != nil {
+			return err
+		}
+		if !ownedByThisDSPA(api, dspa) || string(api.UID) != attempt.SourceAPI.UID {
+			mlmdBeginPrewriteRestore(status)
+			return nil
+		}
+		measureCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		available, sourceBytes, reason, err := r.measureMLMDManagedCapacity(measureCtx, dspa, api, inputs.preparation.Data, inputs.read)
+		cancel()
+		if err != nil {
+			status.Reason = reason
+			status.Message = "Waiting for fresh managed database capacity measurements before authorizing migration writes."
+			return nil
+		}
+		inputs.availableBytes, inputs.sourceBytes = available, sourceBytes
 	}
 	// The outer optimistic-lock patch must use this exact version. A status or
 	// metadata change, including the defer label, invalidates the decision.

@@ -214,6 +214,10 @@ func (r *DSPAReconciler) readMLMDProfile(ctx context.Context, namespace string, 
 	if err := r.liveReader().Get(ctx, client.ObjectKey{Namespace: namespace, Name: spec.secret}, secret); err != nil {
 		return nil, "", client.IgnoreNotFound(err)
 	}
+	if binding := secret.Annotations[mlmdCredentialBinding]; binding != "" &&
+		(!ownsMLMDPreflightCredential(profile, secret) || binding != databaseBinding || mlmdCredentialPending(secret)) {
+		return nil, "PreflightCredentialsUnavailable", nil
+	}
 	dsn, err := mysql.ParseDSN(strings.TrimSpace(string(secret.Data["mysql-dsn"])))
 	if err != nil || dsn.Net != "tcp" || dsn.Addr != net.JoinHostPort(db.Host, db.Port) || dsn.DBName != db.DBName {
 		return nil, "", nil
@@ -253,6 +257,15 @@ func (r *DSPAReconciler) reconcileMLMDPreflight(ctx context.Context, dspa *dspav
 		}
 	}
 	namespace := os.Getenv("DSPO_NAMESPACE")
+	if !classify && mlmdManagedDatabase(dspa) && api != nil && ownedByThisDSPA(api, dspa) {
+		reason, message, err := r.reconcileManagedMLMDPreparation(ctx, namespace, dspa, api)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if reason != "" {
+			return block(reason, message)
+		}
+	}
 	profile, blockedReason, err := r.readMLMDProfile(ctx, namespace, dspa, api, classify)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("read MLMD preflight preparation: %w", err)
@@ -262,6 +275,8 @@ func (r *DSPAReconciler) reconcileMLMDPreflight(ctx context.Context, dspa *dspav
 		return block(blockedReason, "Verify the managed MariaDB Service, Deployment, PVC, and pinned image in the upgrade preparation profile.")
 	case mlmdSchedulerDeploymentRequired:
 		return block(blockedReason, "MLMD cutover requires an existing scheduler Deployment owned by this DSPA.")
+	case "PreflightCredentialsUnavailable":
+		return block(blockedReason, "The generated read-only credential no longer matches the verified managed database.")
 	case mlmdPreflightTLSRequired:
 		return block(blockedReason, "The preflight MySQL DSN must verify the server certificate and hostname. Set tls=true and disable plaintext fallback.")
 	}
