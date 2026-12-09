@@ -282,6 +282,8 @@ To understand how these components interact with each other please refer to the 
 
 ### External PostgreSQL
 
+The database role needs `CONNECT` on the database and `USAGE` and `CREATE` on the schema. If you omit `spec.database.externalDB.schema`, DSPO uses `public`. Fresh PostgreSQL 15+ databases grant the database owner access to create objects in `public`. For a separate pipeline role, either grant it `USAGE` and `CREATE` on `public` in the pipeline database, or pre-create a schema owned by that role and set `spec.database.externalDB.schema` to its name.
+
 Kubernetes accepts an edit from `spec.database.externalDB.engine: mysql` to `postgresql`. When the prerequisite checks pass, the operator reports `APIServerReady=False` while PostgreSQL workloads are gated on the DSP rebase and MLMD removal. The existing API server Deployment stays in place, and healthy pods can continue serving against MySQL. The edit does not migrate data.
 
 ### MariaDB
