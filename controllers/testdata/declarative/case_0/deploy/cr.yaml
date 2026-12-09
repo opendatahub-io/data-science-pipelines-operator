@@ -13,5 +13,3 @@ spec:
   objectStorage:
     minio:
       image: minio:test0
-  mlmd:
-    deploy: true
