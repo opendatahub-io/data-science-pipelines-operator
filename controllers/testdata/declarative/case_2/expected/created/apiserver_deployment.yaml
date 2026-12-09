@@ -108,10 +108,6 @@ spec:
               value: "argolauncherimage:test2"
             - name: V2_DRIVER_IMAGE
               value: "argodriverimage:test2"
-            - name: METADATA_GRPC_SERVICE_SERVICE_HOST
-              value: "ds-pipeline-metadata-grpc-testdsp2.default.svc.cluster.local"
-            - name: METADATA_GRPC_SERVICE_SERVICE_PORT
-              value: "8080"
             - name: ML_PIPELINE_SERVICE_HOST
               value: ds-pipeline-testdsp2.default.svc.cluster.local
             - name: ML_PIPELINE_SERVICE_PORT_GRPC

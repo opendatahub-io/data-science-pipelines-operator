@@ -61,6 +61,7 @@ func TestReconcile_PreservesDeploymentsOnTLSResolutionError(t *testing.T) {
 	dspa.Namespace = namespace
 	dspa.Spec.DSPVersion = "v2" // Required version
 	dspa.Spec.APIServer = &dspav1.APIServer{Deploy: true}
+	dspa.UID = "dspa-uid"
 	require.NoError(t, reconciler.Client.Create(ctx, dspa))
 
 	// Create existing API-server Deployment (with known spec)
@@ -95,8 +96,9 @@ func TestReconcile_PreservesDeploymentsOnTLSResolutionError(t *testing.T) {
 	// Create existing MLMD Envoy Deployment
 	mlmdDep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      fmt.Sprintf("ds-pipeline-metadata-envoy-%s", dspaName),
-			Namespace: namespace,
+			Name:            fmt.Sprintf("ds-pipeline-metadata-envoy-%s", dspaName),
+			Namespace:       namespace,
+			OwnerReferences: []metav1.OwnerReference{dspaOwnerRef(dspa)},
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: pointerToInt32(1),
@@ -172,8 +174,8 @@ func TestReconcile_PreservesDeploymentsOnTLSResolutionError(t *testing.T) {
 	assert.Equal(t, apiServerDep.Spec, apiServerCheck.Spec, "API-server Deployment spec should be unchanged on TLS error")
 
 	mlmdCheck := &appsv1.Deployment{}
-	require.NoError(t, reconciler.Client.Get(ctx, types.NamespacedName{Name: mlmdDep.Name, Namespace: namespace}, mlmdCheck))
-	assert.Equal(t, mlmdDep.Spec, mlmdCheck.Spec, "MLMD Envoy Deployment spec should be unchanged on TLS error")
+	err = reconciler.Client.Get(ctx, types.NamespacedName{Name: mlmdDep.Name, Namespace: namespace}, mlmdCheck)
+	assert.True(t, apierrors.IsNotFound(err), "leftover MLMD Envoy Deployment should be removed")
 }
 
 func TestReconcile_APIServerInternalErrorReturnsRetryErrorAndPreservesDeployments(t *testing.T) {
@@ -186,6 +188,7 @@ func TestReconcile_APIServerInternalErrorReturnsRetryErrorAndPreservesDeployment
 	dspa.Namespace = "testnamespace"
 	dspa.Spec.DSPVersion = "v2"
 	dspa.Spec.APIServer = &dspav1.APIServer{Deploy: true}
+	dspa.UID = "dspa-uid"
 
 	apiServerDep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "ds-pipeline-test-dspa-apiserver-internal-error", Namespace: dspa.Namespace},
@@ -199,7 +202,11 @@ func TestReconcile_APIServerInternalErrorReturnsRetryErrorAndPreservesDeployment
 		},
 	}
 	mlmdDep := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "ds-pipeline-metadata-envoy-test-dspa-apiserver-internal-error", Namespace: dspa.Namespace},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "ds-pipeline-metadata-envoy-test-dspa-apiserver-internal-error",
+			Namespace:       dspa.Namespace,
+			OwnerReferences: []metav1.OwnerReference{dspaOwnerRef(dspa)},
+		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: pointerToInt32(1),
 			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "mlmd-envoy"}},
@@ -231,11 +238,11 @@ func TestReconcile_APIServerInternalErrorReturnsRetryErrorAndPreservesDeployment
 	assert.True(t, apierrors.IsInternalError(err), "internal API errors must be returned for controller-runtime retry: %v", err)
 	assert.Empty(t, result)
 
-	for _, deployment := range []*appsv1.Deployment{apiServerDep, mlmdDep} {
-		current := &appsv1.Deployment{}
-		require.NoError(t, reconciler.Client.Get(ctx, types.NamespacedName{Name: deployment.Name, Namespace: deployment.Namespace}, current))
-		assert.Equal(t, deployment.Spec, current.Spec, "Deployment %s spec should be unchanged after transient APIServer read error", deployment.Name)
-	}
+	current := &appsv1.Deployment{}
+	require.NoError(t, reconciler.Client.Get(ctx, types.NamespacedName{Name: apiServerDep.Name, Namespace: apiServerDep.Namespace}, current))
+	assert.Equal(t, apiServerDep.Spec, current.Spec, "API server Deployment spec should be unchanged after transient APIServer read error")
+	err = reconciler.Client.Get(ctx, types.NamespacedName{Name: mlmdDep.Name, Namespace: mlmdDep.Namespace}, &appsv1.Deployment{})
+	assert.True(t, apierrors.IsNotFound(err), "leftover MLMD Envoy Deployment should be removed")
 }
 
 // TestReconcile_AppliesTLSProfileAndAdherenceToBothDeployments fetches a live
@@ -250,7 +257,6 @@ func TestReconcile_AppliesTLSProfileAndAdherenceToBothDeployments(t *testing.T) 
 	dspa.Namespace = "testnamespace"
 	dspa.Spec.DSPVersion = "v2"
 	dspa.Spec.APIServer = &dspav1.APIServer{Deploy: true, EnableRoute: true}
-	dspa.Spec.MLMD = &dspav1.MLMD{Deploy: true}
 	dspa.Spec.Database.DisableHealthCheck = true
 	dspa.Spec.ObjectStorage.DisableHealthCheck = true
 	dspa.Annotations = map[string]string{dspav1.DisableManagedPipelinesAnnotation: "true"}
@@ -280,12 +286,9 @@ func TestReconcile_AppliesTLSProfileAndAdherenceToBothDeployments(t *testing.T) 
 	require.NoError(t, err)
 
 	apiName := fmt.Sprintf("ds-pipeline-%s", dspa.Name)
-	mlmdName := fmt.Sprintf("ds-pipeline-metadata-envoy-%s", dspa.Name)
 
 	assert.True(t, argsContain(kubeRBACProxyArgs(t, ctx, reconciler, apiName, dspa.Namespace), intermediateOnlyCipher),
 		"API-server kube-rbac-proxy should use Intermediate ciphers under NoOpinion, ignoring the Custom profile")
-	assert.True(t, argsContain(kubeRBACProxyArgs(t, ctx, reconciler, mlmdName, dspa.Namespace), intermediateOnlyCipher),
-		"MLMD Envoy kube-rbac-proxy should use Intermediate ciphers under NoOpinion, ignoring the Custom profile")
 	assertOperandFlags(t, ctx, reconciler, apiName, dspa.Namespace, "ds-pipeline-api-server", "", "",
 		"operand must keep serving defaults under NoOpinion")
 
@@ -297,11 +300,8 @@ func TestReconcile_AppliesTLSProfileAndAdherenceToBothDeployments(t *testing.T) 
 	require.NoError(t, err)
 
 	apiArgs := kubeRBACProxyArgs(t, ctx, reconciler, apiName, dspa.Namespace)
-	mlmdArgs := kubeRBACProxyArgs(t, ctx, reconciler, mlmdName, dspa.Namespace)
 	assert.True(t, argsHavePrefix(apiArgs, "--tls-cipher-suites") && !argsContain(apiArgs, intermediateOnlyCipher),
 		"API-server should apply the Custom cipher list under StrictAllComponents")
-	assert.True(t, argsHavePrefix(mlmdArgs, "--tls-cipher-suites") && !argsContain(mlmdArgs, intermediateOnlyCipher),
-		"MLMD Envoy should apply the Custom cipher list under StrictAllComponents")
 	assertOperandFlags(t, ctx, reconciler, apiName, dspa.Namespace, "ds-pipeline-api-server",
 		"VersionTLS12", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
 		"operand should apply the Custom profile under StrictAllComponents")
@@ -314,11 +314,8 @@ func TestReconcile_AppliesTLSProfileAndAdherenceToBothDeployments(t *testing.T) 
 	require.NoError(t, err)
 
 	apiArgs = kubeRBACProxyArgs(t, ctx, reconciler, apiName, dspa.Namespace)
-	mlmdArgs = kubeRBACProxyArgs(t, ctx, reconciler, mlmdName, dspa.Namespace)
 	assert.True(t, argsHavePrefix(apiArgs, "--tls-min-version=VersionTLS13") && !argsHavePrefix(apiArgs, "--tls-cipher-suites"),
 		"API-server should use TLS 1.3 with no cipher flag after Modern profile")
-	assert.True(t, argsHavePrefix(mlmdArgs, "--tls-min-version=VersionTLS13") && !argsHavePrefix(mlmdArgs, "--tls-cipher-suites"),
-		"MLMD Envoy should use TLS 1.3 with no cipher flag after Modern profile")
 	assertOperandFlags(t, ctx, reconciler, apiName, dspa.Namespace, "ds-pipeline-api-server",
 		"VersionTLS13", "", "operand should use TLS 1.3 with no cipher flag after Modern profile")
 }

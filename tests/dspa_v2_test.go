@@ -32,13 +32,6 @@ import (
 // TestDSPADeployment verifies the expected pod count and deployment availability
 // for the configured storage, database, and Argo management settings.
 func (suite *IntegrationTestSuite) TestDSPADeployment() {
-	podCount := 8
-	if suite.DSPA.Spec.ObjectStorage.ExternalStorage != nil {
-		podCount--
-	}
-	if suite.DSPA.Spec.Database.ExternalDB != nil {
-		podCount--
-	}
 	deployments := []string{
 		fmt.Sprintf("ds-pipeline-%s", suite.DSPA.Name),
 		fmt.Sprintf("ds-pipeline-persistenceagent-%s", suite.DSPA.Name),
@@ -47,11 +40,11 @@ func (suite *IntegrationTestSuite) TestDSPADeployment() {
 
 	skippedDeployments := []string{}
 
-	if suite.DSPA.Spec.ObjectStorage.ExternalStorage == nil && suite.DSPA.Spec.Database.ExternalDB == nil {
-		deployments = append(deployments,
-			fmt.Sprintf("mariadb-%s", suite.DSPA.Name),
-			fmt.Sprintf("minio-%s", suite.DSPA.Name),
-		)
+	if suite.DSPA.Spec.Database.ExternalDB == nil {
+		deployments = append(deployments, fmt.Sprintf("mariadb-%s", suite.DSPA.Name))
+	}
+	if suite.DSPA.Spec.ObjectStorage.ExternalStorage == nil {
+		deployments = append(deployments, fmt.Sprintf("minio-%s", suite.DSPA.Name))
 	}
 
 	if suite.ArgoWorkflowsControllersManagementState == "Managed" || suite.ArgoWorkflowsControllersManagementState == "" {
@@ -59,11 +52,14 @@ func (suite *IntegrationTestSuite) TestDSPADeployment() {
 			fmt.Sprintf("ds-pipeline-workflow-controller-%s", suite.DSPA.Name),
 		)
 	} else {
-		podCount--
 		skippedDeployments = append(skippedDeployments,
 			fmt.Sprintf("ds-pipeline-workflow-controller-%s", suite.DSPA.Name),
 		)
 	}
+
+	// One running pod per operand Deployment above (pre-MLMD-removal tests used a
+	// base of 8 = len(deployments) + envoy/grpc, without listing MLMD in deployments).
+	podCount := len(deployments)
 
 	suite.T().Run("with default MariaDB and Minio", func(t *testing.T) {
 		t.Run(fmt.Sprintf("should have %d pods", podCount), func(t *testing.T) {
