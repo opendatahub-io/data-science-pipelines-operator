@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	dspav1 "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -43,14 +44,16 @@ func TestPostgreSQLSchemaPrivileges(t *testing.T) {
 
 	suffix := rand.Text()[:26]
 	roleName := "dspo_probe_" + suffix
+	databaseName := "dspo_pipeline_" + suffix
 	schemaName := "Pipeline_" + suffix
 	role := pgx.Identifier{roleName}.Sanitize()
+	database := pgx.Identifier{databaseName}.Sanitize()
 	schema := pgx.Identifier{schemaName}.Sanitize()
 	password := rand.Text()
 	t.Cleanup(func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, err := admin.Exec(cleanupCtx, "DROP SCHEMA IF EXISTS "+schema)
+		_, err := admin.Exec(cleanupCtx, "DROP DATABASE IF EXISTS "+database)
 		assert.NoError(t, err)
 		_, err = admin.Exec(cleanupCtx, "DROP ROLE IF EXISTS "+role)
 		assert.NoError(t, err)
@@ -59,14 +62,44 @@ func TestPostgreSQLSchemaPrivileges(t *testing.T) {
 	// rand.Text uses only ASCII letters and digits, so the password is safe as a SQL literal.
 	_, err = admin.Exec(ctx, "CREATE ROLE "+role+" LOGIN NOSUPERUSER NOCREATEDB PASSWORD '"+password+"'")
 	require.NoError(t, err)
-	_, err = admin.Exec(ctx, "CREATE SCHEMA "+schema)
+	_, err = admin.Exec(ctx, "CREATE DATABASE "+database)
+	require.NoError(t, err)
+
+	pipelineCfg := cfg.Copy()
+	pipelineCfg.Database = databaseName
+	pipelineAdmin, err := pgx.ConnectConfig(ctx, pipelineCfg)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		assert.NoError(t, pipelineAdmin.Close(cleanupCtx))
+	})
+	_, err = pipelineAdmin.Exec(ctx, "CREATE SCHEMA "+schema)
 	require.NoError(t, err)
 
 	db := DBConnection{
 		Host: cfg.Host, Port: strconv.Itoa(int(cfg.Port)), Username: roleName,
-		DBName: cfg.Database, Schema: schemaName,
+		DBName: databaseName, Schema: schemaName,
 	}
 	options := map[string]string{"sslmode": "disable"}
+	t.Run("omitted schema", func(t *testing.T) {
+		var canCreate bool
+		err := pipelineAdmin.QueryRow(ctx, "SELECT pg_catalog.has_schema_privilege($1::name, 'public', 'CREATE')", roleName).Scan(&canCreate)
+		require.NoError(t, err)
+		if canCreate {
+			t.Skip("requires PostgreSQL 15+ default privileges on public")
+		}
+
+		probe := db
+		require.NoError(t, probe.setupPostgreSQL(&dspav1.Database{ExternalDB: &dspav1.ExternalDB{}}))
+		require.Equal(t, "public", probe.Schema)
+		require.ErrorContains(t, checkPostgreSQL(probe, password, options, nil, 5*time.Second), `requires CREATE on schema "public"`)
+
+		_, err = pipelineAdmin.Exec(ctx, "GRANT CREATE ON SCHEMA public TO "+role)
+		require.NoError(t, err)
+		require.NoError(t, checkPostgreSQL(probe, password, options, nil, 5*time.Second))
+	})
+
 	for _, tt := range []struct {
 		name  string
 		grant string
@@ -82,9 +115,9 @@ func TestPostgreSQLSchemaPrivileges(t *testing.T) {
 			if tt.grant == "" {
 				probe.Schema += "_missing"
 			} else {
-				_, err := admin.Exec(ctx, "REVOKE ALL ON SCHEMA "+schema+" FROM "+role)
+				_, err := pipelineAdmin.Exec(ctx, "REVOKE ALL ON SCHEMA "+schema+" FROM "+role)
 				require.NoError(t, err)
-				_, err = admin.Exec(ctx, "GRANT "+tt.grant+" ON SCHEMA "+schema+" TO "+role)
+				_, err = pipelineAdmin.Exec(ctx, "GRANT "+tt.grant+" ON SCHEMA "+schema+" TO "+role)
 				require.NoError(t, err)
 			}
 			err := checkPostgreSQL(probe, password, options, nil, 5*time.Second)
