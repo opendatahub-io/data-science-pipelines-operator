@@ -120,9 +120,6 @@ func TestDeployAPIServer(t *testing.T) {
 			APIServer: &dspav1.APIServer{
 				Deploy: true,
 			},
-			MLMD: &dspav1.MLMD{
-				Deploy: true,
-			},
 			Database: &dspav1.Database{
 				DisableHealthCheck: false,
 				MariaDB: &dspav1.MariaDB{
@@ -168,6 +165,33 @@ func TestDeployAPIServer(t *testing.T) {
 	apiServerReady, err := reconciler.evaluateCondition(ctx, dspa, params.APIServerDefaultResourceName, config.APIServerReady)
 	assert.Equal(t, "Deploying", apiServerReady.Reason)
 	assert.Nil(t, err)
+
+	for _, name := range []string{"initial-runtime", "rotated-runtime"} {
+		ref := &dspav1.SecretKeyValue{Name: name, Key: "password"}
+		params.MLMDRuntimeDB = &dspav1.ExternalDB{PasswordSecret: ref}
+		params.DBConnection.CredentialsSecret = ref
+		require.NoError(t, reconciler.ReconcileAPIServer(ctx, dspa, params))
+		require.NoError(t, reconciler.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: expectedAPIServerName}, deployment))
+		pod := deployment.Spec.Template.Spec
+		var verifier *corev1.SecretVolumeSource
+		for _, volume := range pod.Volumes {
+			if volume.Name == "cutover-db" {
+				verifier = volume.Secret
+			}
+		}
+		require.NotNil(t, verifier)
+		require.Equal(t, name, verifier.SecretName)
+		var passwords int
+		for _, container := range pod.Containers {
+			for _, env := range container.Env {
+				if env.Name == "DBCONFIG_PASSWORD" || env.Name == "DBCONFIG_MYSQLCONFIG_PASSWORD" {
+					require.Equal(t, name, env.ValueFrom.SecretKeyRef.Name)
+					passwords++
+				}
+			}
+		}
+		require.Equal(t, 2, passwords)
+	}
 }
 
 func TestDontDeployAPIServer(t *testing.T) {
@@ -358,7 +382,6 @@ func TestDeployAPIServerWithoutManagedPipelines(t *testing.T) {
 			APIServer: &dspav1.APIServer{
 				Deploy: true,
 			},
-			MLMD: &dspav1.MLMD{Deploy: true},
 			Database: &dspav1.Database{
 				DisableHealthCheck: false,
 				MariaDB:            &dspav1.MariaDB{Deploy: true},
@@ -409,9 +432,6 @@ func TestApiServerEndpoints(t *testing.T) {
 		Spec: dspav1.DSPASpec{
 			PodToPodTLS: testutil.BoolPtr(false),
 			APIServer: &dspav1.APIServer{
-				Deploy: true,
-			},
-			MLMD: &dspav1.MLMD{
 				Deploy: true,
 			},
 			Database: &dspav1.Database{
@@ -1461,9 +1481,6 @@ func TestReconcileAPIServer_ServiceAccountAnnotations(t *testing.T) {
 					PodToPodTLS:               testutil.BoolPtr(false),
 					ServiceAccountAnnotations: tt.serviceAccountAnnotations,
 					APIServer: &dspav1.APIServer{
-						Deploy: true,
-					},
-					MLMD: &dspav1.MLMD{
 						Deploy: true,
 					},
 					Database: &dspav1.Database{

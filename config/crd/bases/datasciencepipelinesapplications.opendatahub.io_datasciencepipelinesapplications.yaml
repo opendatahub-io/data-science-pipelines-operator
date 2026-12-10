@@ -747,182 +747,6 @@ spec:
                     - DISABLED
                     type: string
                 type: object
-              mlmd:
-                properties:
-                  deploy:
-                    default: false
-                    description: 'Enable DS Pipelines Operator management of MLMD.
-                      Setting Deploy to false disables operator reconciliation. Default:
-                      true'
-                    type: boolean
-                  envoy:
-                    properties:
-                      deployRoute:
-                        default: true
-                        type: boolean
-                      image:
-                        type: string
-                      resourceClaims:
-                        description: |-
-                          ResourceClaims defines which ResourceClaims must be allocated
-                          and reserved before the Pod is allowed to start.
-                        items:
-                          description: |-
-                            PodResourceClaim references exactly one ResourceClaim, either directly or
-                            through a ResourceClaimTemplate.
-                          properties:
-                            name:
-                              description: Name uniquely identifies this resource
-                                claim inside the pod.
-                              maxLength: 63
-                              minLength: 1
-                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                              type: string
-                            resourceClaimName:
-                              description: ResourceClaimName names an existing ResourceClaim
-                                in the pod namespace.
-                              maxLength: 253
-                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                              type: string
-                            resourceClaimTemplateName:
-                              description: ResourceClaimTemplateName names a ResourceClaimTemplate
-                                in the pod namespace.
-                              maxLength: 253
-                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                              type: string
-                          required:
-                          - name
-                          type: object
-                          x-kubernetes-validations:
-                          - message: exactly one of resourceClaimName and resourceClaimTemplateName
-                              must be set
-                            rule: has(self.resourceClaimName) != has(self.resourceClaimTemplateName)
-                        type: array
-                        x-kubernetes-list-map-keys:
-                        - name
-                        x-kubernetes-list-type: map
-                      resources:
-                        description: |-
-                          ResourceRequirements structures compute resource requirements.
-                          Replaces ResourceRequirements from corev1 which also includes optional storage field.
-                          We handle storage field separately, and should not include it as a subfield for Resources.
-                        properties:
-                          limits:
-                            properties:
-                              cpu:
-                                anyOf:
-                                - type: integer
-                                - type: string
-                                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                x-kubernetes-int-or-string: true
-                              memory:
-                                anyOf:
-                                - type: integer
-                                - type: string
-                                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                x-kubernetes-int-or-string: true
-                            type: object
-                          requests:
-                            properties:
-                              cpu:
-                                anyOf:
-                                - type: integer
-                                - type: string
-                                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                x-kubernetes-int-or-string: true
-                              memory:
-                                anyOf:
-                                - type: integer
-                                - type: string
-                                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                x-kubernetes-int-or-string: true
-                            type: object
-                        type: object
-                    type: object
-                  grpc:
-                    properties:
-                      image:
-                        type: string
-                      port:
-                        type: string
-                      resourceClaims:
-                        description: |-
-                          ResourceClaims defines which ResourceClaims must be allocated
-                          and reserved before the Pod is allowed to start.
-                        items:
-                          description: |-
-                            PodResourceClaim references exactly one ResourceClaim, either directly or
-                            through a ResourceClaimTemplate.
-                          properties:
-                            name:
-                              description: Name uniquely identifies this resource
-                                claim inside the pod.
-                              maxLength: 63
-                              minLength: 1
-                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                              type: string
-                            resourceClaimName:
-                              description: ResourceClaimName names an existing ResourceClaim
-                                in the pod namespace.
-                              maxLength: 253
-                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                              type: string
-                            resourceClaimTemplateName:
-                              description: ResourceClaimTemplateName names a ResourceClaimTemplate
-                                in the pod namespace.
-                              maxLength: 253
-                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                              type: string
-                          required:
-                          - name
-                          type: object
-                          x-kubernetes-validations:
-                          - message: exactly one of resourceClaimName and resourceClaimTemplateName
-                              must be set
-                            rule: has(self.resourceClaimName) != has(self.resourceClaimTemplateName)
-                        type: array
-                        x-kubernetes-list-map-keys:
-                        - name
-                        x-kubernetes-list-type: map
-                      resources:
-                        description: |-
-                          ResourceRequirements structures compute resource requirements.
-                          Replaces ResourceRequirements from corev1 which also includes optional storage field.
-                          We handle storage field separately, and should not include it as a subfield for Resources.
-                        properties:
-                          limits:
-                            properties:
-                              cpu:
-                                anyOf:
-                                - type: integer
-                                - type: string
-                                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                x-kubernetes-int-or-string: true
-                              memory:
-                                anyOf:
-                                - type: integer
-                                - type: string
-                                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                x-kubernetes-int-or-string: true
-                            type: object
-                          requests:
-                            properties:
-                              cpu:
-                                anyOf:
-                                - type: integer
-                                - type: string
-                                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                x-kubernetes-int-or-string: true
-                              memory:
-                                anyOf:
-                                - type: integer
-                                - type: string
-                                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                x-kubernetes-int-or-string: true
-                            type: object
-                        type: object
-                    type: object
-                type: object
               networkPolicy:
                 description: |-
                   NetworkPolicy configures administrator overrides for operand NetworkPolicies.
@@ -1887,6 +1711,9 @@ spec:
                         type: string
                     type: object
                   mlmdProxy:
+                    description: |-
+                      MLMDProxy is always serialized. ML-Metadata is not deployed; an empty
+                      object keeps clients that read status.components.mlmdProxy.url from crashing.
                     properties:
                       externalUrl:
                         type: string
@@ -1950,6 +1777,329 @@ spec:
                   - type
                   type: object
                 type: array
+              mlmdUpgrade:
+                description: |-
+                  MLMDUpgradeStatus reports cutover progress independently of KFP availability.
+                  Credentials and private backup or runtime evidence are kept outside DSPA status.
+                properties:
+                  activeRunCount:
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  activeRunCountObservedAt:
+                    format: date-time
+                    type: string
+                  attempt:
+                    description: MLMDUpgradeAttempt is the durable identity of work
+                      owned by the migration controller.
+                    properties:
+                      databaseIdentity:
+                        type: string
+                      drain:
+                        description: |-
+                          MLMDDrainCheckpoint holds the references needed to undo reversible drain.
+                          The original Route fields are stored in the protected operator namespace.
+                        properties:
+                          check:
+                            properties:
+                              name:
+                                type: string
+                              uid:
+                                type: string
+                            required:
+                            - name
+                            type: object
+                          checkAccount:
+                            type: string
+                          historicalDigest:
+                            type: string
+                          maintenanceImage:
+                            type: string
+                          nextCheckAt:
+                            format: date-time
+                            type: string
+                          qualificationUID:
+                            type: string
+                          scheduleDigest:
+                            type: string
+                          schedulerPaused:
+                            type: boolean
+                          snapshotUID:
+                            type: string
+                        required:
+                        - checkAccount
+                        - maintenanceImage
+                        - qualificationUID
+                        type: object
+                      dspaUID:
+                        type: string
+                      freshCandidate:
+                        description: FreshCandidate mirrors the status field for compatibility
+                          with older controllers.
+                        type: boolean
+                      id:
+                        type: string
+                      inputFingerprint:
+                        type: string
+                      job:
+                        properties:
+                          name:
+                            type: string
+                          uid:
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      managedDatabaseBinding:
+                        description: ManagedDatabaseBinding records the verified Service,
+                          Deployment, PVC and image.
+                        type: string
+                      managedDatabaseImage:
+                        type: string
+                      managedDatabaseRuntimeDigests:
+                        description: ManagedDatabaseRuntimeDigests records the qualified
+                          platform manifests for an image index.
+                        items:
+                          type: string
+                        type: array
+                      postwrite:
+                        description: MLMDPostwriteCheckpoint is the durable authorization
+                          to write to the fenced database.
+                        properties:
+                          approvedInputs:
+                            description: MLMDApprovedInputs identifies the DSPA spec
+                              and preparation data approved for migration writes.
+                            properties:
+                              dspaSpecDigest:
+                                type: string
+                              preparationDataDigest:
+                                type: string
+                              preparationUID:
+                                type: string
+                              version:
+                                type: integer
+                            required:
+                            - dspaSpecDigest
+                            - preparationDataDigest
+                            - preparationUID
+                            - version
+                            type: object
+                          authorizedAt:
+                            format: date-time
+                            type: string
+                          availableBytes:
+                            description: The final disk budget is refreshed after
+                              fencing for generated preparations.
+                            format: int64
+                            type: integer
+                          candidatePodUID:
+                            type: string
+                          candidateUID:
+                            type: string
+                          check:
+                            properties:
+                              name:
+                                type: string
+                              uid:
+                                type: string
+                            required:
+                            - name
+                            type: object
+                          generation:
+                            format: int64
+                            type: integer
+                          migration:
+                            properties:
+                              name:
+                                type: string
+                              uid:
+                                type: string
+                            required:
+                            - name
+                            type: object
+                          migrationSecretUID:
+                            type: string
+                          mlmdDatabaseBytes:
+                            format: int64
+                            type: integer
+                          reopenDeadline:
+                            description: ReopenDeadline bounds public Route verification,
+                              including Job creation and result observation.
+                            format: date-time
+                            type: string
+                          runtimeCredential:
+                            description: |-
+                              RuntimeCredential is the current replacement credential after cutover.
+                              RuntimeSecretUID continues to identify the originally authorized Secret.
+                            properties:
+                              secretName:
+                                type: string
+                              secretUID:
+                                type: string
+                            required:
+                            - secretName
+                            - secretUID
+                            type: object
+                          runtimeSecretUID:
+                            type: string
+                          smokeJobUID:
+                            type: string
+                        required:
+                        - authorizedAt
+                        - generation
+                        - migration
+                        - migrationSecretUID
+                        - runtimeSecretUID
+                        type: object
+                      prewrite:
+                        description: |-
+                          MLMDPrewriteCheckpoint binds the legacy shutdown and reversible database work
+                          to the prepared release inputs. It never authorizes migration writes.
+                        properties:
+                          apiSpecDigest:
+                            type: string
+                          backup:
+                            properties:
+                              digest:
+                                type: string
+                              versionID:
+                                type: string
+                            required:
+                            - digest
+                            - versionID
+                            type: object
+                          deadline:
+                            format: date-time
+                            type: string
+                          fenceSnapshot:
+                            properties:
+                              digest:
+                                type: string
+                              versionID:
+                                type: string
+                            required:
+                            - digest
+                            - versionID
+                            type: object
+                          fenceStarted:
+                            type: boolean
+                          generation:
+                            format: int64
+                            type: integer
+                          holdOnRestore:
+                            type: boolean
+                          job:
+                            properties:
+                              name:
+                                type: string
+                              uid:
+                                type: string
+                            required:
+                            - name
+                            type: object
+                          profileUID:
+                            type: string
+                          readSecretUID:
+                            type: string
+                          restoreRetry:
+                            description: RestoreRetry records the one administrator-approved
+                              retry alongside the failed Job.
+                            properties:
+                              name:
+                                type: string
+                              uid:
+                                type: string
+                            required:
+                            - name
+                            type: object
+                          secretUID:
+                            type: string
+                        required:
+                        - apiSpecDigest
+                        - deadline
+                        - profileUID
+                        - readSecretUID
+                        - secretUID
+                        type: object
+                      scheduler:
+                        properties:
+                          name:
+                            type: string
+                          replicas:
+                            format: int32
+                            type: integer
+                          uid:
+                            type: string
+                        required:
+                        - name
+                        - replicas
+                        - uid
+                        type: object
+                      sourceAPI:
+                        properties:
+                          name:
+                            type: string
+                          replicas:
+                            format: int32
+                            type: integer
+                          uid:
+                            type: string
+                        required:
+                        - name
+                        - replicas
+                        - uid
+                        type: object
+                      step:
+                        type: string
+                      targetImage:
+                        type: string
+                    required:
+                    - dspaUID
+                    - id
+                    - inputFingerprint
+                    - step
+                    - targetImage
+                    type: object
+                  failedPrewriteProfileUID:
+                    description: FailedPrewriteProfileUID blocks automatic retries
+                      after pre-write rollback.
+                    type: string
+                  freshCandidate:
+                    description: FreshCandidate preserves eligibility to accept a
+                      fresh schema across preflight attempts.
+                    type: boolean
+                  legacyAPIServing:
+                    type: boolean
+                  maintenanceActive:
+                    type: boolean
+                  message:
+                    type: string
+                  phase:
+                    description: MLMDUpgradePhase describes the user-visible state
+                      of a legacy MLMD upgrade.
+                    enum:
+                    - Queued
+                    - PreflightBlocked
+                    - Draining
+                    - Deferred
+                    - Migrating
+                    - Validating
+                    - Reopening
+                    - Failed
+                    - Complete
+                    type: string
+                  reason:
+                    type: string
+                  trafficFingerprint:
+                    description: TrafficFingerprint binds the OpenShift qualification
+                      receipt to the observed ingress configuration.
+                    type: string
+                required:
+                - legacyAPIServing
+                - maintenanceActive
+                - phase
+                - reason
+                type: object
             type: object
         type: object
     served: true

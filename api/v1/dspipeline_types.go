@@ -44,7 +44,6 @@ type DSPASpec struct {
 	// ObjectStorage specifies Object Store configurations, used for DS Pipelines artifact passing and storage. Specify either the your own External Storage (e.g. AWS S3), or use the default Minio deployment (unsupported, primarily for development, and testing) .
 	// +kubebuilder:validation:Required
 	*ObjectStorage `json:"objectStorage"`
-	*MLMD          `json:"mlmd,omitempty"`
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:default:="v2"
 	DSPVersion string `json:"dspVersion,omitempty"`
@@ -455,15 +454,6 @@ type Minio struct {
 	Image string `json:"image"`
 }
 
-type MLMD struct {
-	// Enable DS Pipelines Operator management of MLMD. Setting Deploy to false disables operator reconciliation. Default: true
-	// +kubebuilder:default:=false
-	// +kubebuilder:validation:Optional
-	Deploy bool `json:"deploy"`
-	*Envoy `json:"envoy,omitempty"`
-	*GRPC  `json:"grpc,omitempty"`
-}
-
 type Envoy struct {
 	Resources *ResourceRequirements `json:"resources,omitempty"`
 	// ResourceClaims defines which ResourceClaims must be allocated
@@ -637,14 +627,163 @@ func (c *CredentialsMode) IsFromEnv() bool {
 
 type DSPAStatus struct {
 	// +kubebuilder:validation:Optional
-	Components ComponentStatus    `json:"components,omitempty"`
-	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	Components  ComponentStatus    `json:"components,omitempty"`
+	Conditions  []metav1.Condition `json:"conditions,omitempty"`
+	MLMDUpgrade *MLMDUpgradeStatus `json:"mlmdUpgrade,omitempty"`
+}
+
+// MLMDUpgradePhase describes the user-visible state of a legacy MLMD upgrade.
+// +kubebuilder:validation:Enum=Queued;PreflightBlocked;Draining;Deferred;Migrating;Validating;Reopening;Failed;Complete
+type MLMDUpgradePhase string
+
+const (
+	MLMDUpgradeQueued           MLMDUpgradePhase = "Queued"
+	MLMDUpgradePreflightBlocked MLMDUpgradePhase = "PreflightBlocked"
+	MLMDUpgradeDraining         MLMDUpgradePhase = "Draining"
+	MLMDUpgradeDeferred         MLMDUpgradePhase = "Deferred"
+	MLMDUpgradeMigrating        MLMDUpgradePhase = "Migrating"
+	MLMDUpgradeValidating       MLMDUpgradePhase = "Validating"
+	MLMDUpgradeReopening        MLMDUpgradePhase = "Reopening"
+	MLMDUpgradeFailed           MLMDUpgradePhase = "Failed"
+	MLMDUpgradeComplete         MLMDUpgradePhase = "Complete"
+)
+
+// MLMDUpgradeStatus reports cutover progress independently of KFP availability.
+// Credentials and private backup or runtime evidence are kept outside DSPA status.
+type MLMDUpgradeStatus struct {
+	Phase             MLMDUpgradePhase `json:"phase"`
+	Reason            string           `json:"reason"`
+	Message           string           `json:"message,omitempty"`
+	LegacyAPIServing  bool             `json:"legacyAPIServing"`
+	MaintenanceActive bool             `json:"maintenanceActive"`
+	// FreshCandidate preserves eligibility to accept a fresh schema across preflight attempts.
+	FreshCandidate bool `json:"freshCandidate,omitempty"`
+	// TrafficFingerprint binds the OpenShift qualification receipt to the observed ingress configuration.
+	TrafficFingerprint string `json:"trafficFingerprint,omitempty"`
+	// FailedPrewriteProfileUID blocks automatic retries after pre-write rollback.
+	FailedPrewriteProfileUID string `json:"failedPrewriteProfileUID,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	ActiveRunCount           *int32              `json:"activeRunCount,omitempty"`
+	ActiveRunCountObservedAt *metav1.Time        `json:"activeRunCountObservedAt,omitempty"`
+	Attempt                  *MLMDUpgradeAttempt `json:"attempt,omitempty"`
+}
+
+// MLMDUpgradeAttempt is the durable identity of work owned by the migration controller.
+type MLMDUpgradeAttempt struct {
+	ID               string                   `json:"id"`
+	DSPAUID          string                   `json:"dspaUID"`
+	Step             string                   `json:"step"`
+	TargetImage      string                   `json:"targetImage"`
+	InputFingerprint string                   `json:"inputFingerprint"`
+	DatabaseIdentity string                   `json:"databaseIdentity,omitempty"`
+	SourceAPI        *MLMDUpgradeDeployment   `json:"sourceAPI,omitempty"`
+	Scheduler        *MLMDUpgradeDeployment   `json:"scheduler,omitempty"`
+	Job              *MLMDUpgradeJob          `json:"job,omitempty"`
+	Drain            *MLMDDrainCheckpoint     `json:"drain,omitempty"`
+	Prewrite         *MLMDPrewriteCheckpoint  `json:"prewrite,omitempty"`
+	Postwrite        *MLMDPostwriteCheckpoint `json:"postwrite,omitempty"`
+
+	// ManagedDatabaseBinding records the verified Service, Deployment, PVC and image.
+	ManagedDatabaseBinding string `json:"managedDatabaseBinding,omitempty"`
+	ManagedDatabaseImage   string `json:"managedDatabaseImage,omitempty"`
+	// ManagedDatabaseRuntimeDigests records the qualified platform manifests for an image index.
+	ManagedDatabaseRuntimeDigests []string `json:"managedDatabaseRuntimeDigests,omitempty"`
+
+	// FreshCandidate mirrors the status field for compatibility with older controllers.
+	FreshCandidate bool `json:"freshCandidate,omitempty"`
+}
+
+// MLMDPostwriteCheckpoint is the durable authorization to write to the fenced database.
+type MLMDPostwriteCheckpoint struct {
+	AuthorizedAt       metav1.Time         `json:"authorizedAt"`
+	Generation         int64               `json:"generation"`
+	Migration          MLMDUpgradeJob      `json:"migration"`
+	MigrationSecretUID string              `json:"migrationSecretUID"`
+	RuntimeSecretUID   string              `json:"runtimeSecretUID"`
+	CandidateUID       string              `json:"candidateUID,omitempty"`
+	CandidatePodUID    string              `json:"candidatePodUID,omitempty"`
+	SmokeJobUID        string              `json:"smokeJobUID,omitempty"`
+	Check              *MLMDUpgradeJob     `json:"check,omitempty"`
+	ApprovedInputs     *MLMDApprovedInputs `json:"approvedInputs,omitempty"`
+	// The final disk budget is refreshed after fencing for generated preparations.
+	AvailableBytes    uint64 `json:"availableBytes,omitempty"`
+	MLMDDatabaseBytes uint64 `json:"mlmdDatabaseBytes,omitempty"`
+	// ReopenDeadline bounds public Route verification, including Job creation and result observation.
+	ReopenDeadline *metav1.Time `json:"reopenDeadline,omitempty"`
+	// RuntimeCredential is the current replacement credential after cutover.
+	// RuntimeSecretUID continues to identify the originally authorized Secret.
+	RuntimeCredential *MLMDRuntimeCredential `json:"runtimeCredential,omitempty"`
+}
+
+type MLMDRuntimeCredential struct {
+	SecretName string `json:"secretName"`
+	SecretUID  string `json:"secretUID"`
+}
+
+// MLMDApprovedInputs identifies the DSPA spec and preparation data approved for migration writes.
+type MLMDApprovedInputs struct {
+	Version               int    `json:"version"`
+	DSPASpecDigest        string `json:"dspaSpecDigest"`
+	PreparationUID        string `json:"preparationUID"`
+	PreparationDataDigest string `json:"preparationDataDigest"`
+}
+
+// MLMDPrewriteCheckpoint binds the legacy shutdown and reversible database work
+// to the prepared release inputs. It never authorizes migration writes.
+type MLMDPrewriteCheckpoint struct {
+	Generation    int64                    `json:"generation,omitempty"`
+	ProfileUID    string                   `json:"profileUID"`
+	SecretUID     string                   `json:"secretUID"`
+	ReadSecretUID string                   `json:"readSecretUID"`
+	APISpecDigest string                   `json:"apiSpecDigest"`
+	Deadline      metav1.Time              `json:"deadline"`
+	Job           *MLMDUpgradeJob          `json:"job,omitempty"`
+	FenceSnapshot *MLMDMaintenanceArtifact `json:"fenceSnapshot,omitempty"`
+	Backup        *MLMDMaintenanceArtifact `json:"backup,omitempty"`
+	FenceStarted  bool                     `json:"fenceStarted,omitempty"`
+	HoldOnRestore bool                     `json:"holdOnRestore,omitempty"`
+
+	// RestoreRetry records the one administrator-approved retry alongside the failed Job.
+	RestoreRetry *MLMDUpgradeJob `json:"restoreRetry,omitempty"`
+}
+
+type MLMDMaintenanceArtifact struct {
+	VersionID string `json:"versionID"`
+	Digest    string `json:"digest"`
+}
+
+// MLMDDrainCheckpoint holds the references needed to undo reversible drain.
+// The original Route fields are stored in the protected operator namespace.
+type MLMDDrainCheckpoint struct {
+	QualificationUID string          `json:"qualificationUID"`
+	SnapshotUID      string          `json:"snapshotUID,omitempty"`
+	ScheduleDigest   string          `json:"scheduleDigest,omitempty"`
+	HistoricalDigest string          `json:"historicalDigest,omitempty"`
+	MaintenanceImage string          `json:"maintenanceImage"`
+	CheckAccount     string          `json:"checkAccount"`
+	Check            *MLMDUpgradeJob `json:"check,omitempty"`
+	SchedulerPaused  bool            `json:"schedulerPaused,omitempty"`
+	NextCheckAt      *metav1.Time    `json:"nextCheckAt,omitempty"`
+}
+
+type MLMDUpgradeDeployment struct {
+	Name     string `json:"name"`
+	UID      string `json:"uid"`
+	Replicas int32  `json:"replicas"`
+}
+
+type MLMDUpgradeJob struct {
+	Name string `json:"name"`
+	UID  string `json:"uid,omitempty"`
 }
 
 type ComponentStatus struct {
 	// +kubebuilder:validation:Optional
-	MLMDProxy ComponentDetailStatus `json:"mlmdProxy,omitempty"`
 	APIServer ComponentDetailStatus `json:"apiServer,omitempty"`
+	// MLMDProxy is always serialized. ML-Metadata is not deployed; an empty
+	// object keeps clients that read status.components.mlmdProxy.url from crashing.
+	// +kubebuilder:validation:Optional
+	MLMDProxy ComponentDetailStatus `json:"mlmdProxy"`
 }
 
 type ComponentDetailStatus struct {

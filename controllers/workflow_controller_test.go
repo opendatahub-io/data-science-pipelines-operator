@@ -102,7 +102,6 @@ func TestDeployWorkflowController(t *testing.T) {
 					Deploy: true,
 				},
 			},
-			MLMD: &dspav1.MLMD{Deploy: true},
 			ObjectStorage: &dspav1.ObjectStorage{
 				DisableHealthCheck: false,
 				Minio: &dspav1.Minio{
@@ -192,7 +191,6 @@ func TestWorkflowControllerAdditionalEgressRulesRender(t *testing.T) {
 					Deploy: true,
 				},
 			},
-			MLMD: &dspav1.MLMD{Deploy: true},
 			ObjectStorage: &dspav1.ObjectStorage{
 				DisableHealthCheck: false,
 				Minio: &dspav1.Minio{
@@ -308,7 +306,6 @@ func TestChangeManagementStateWorkflowController(t *testing.T) {
 					Deploy: true,
 				},
 			},
-			MLMD: &dspav1.MLMD{Deploy: true},
 			ObjectStorage: &dspav1.ObjectStorage{
 				DisableHealthCheck: false,
 				Minio: &dspav1.Minio{
@@ -395,7 +392,6 @@ func TestBadManagementStateWorkflowController(t *testing.T) {
 					Deploy: true,
 				},
 			},
-			MLMD: &dspav1.MLMD{Deploy: true},
 			ObjectStorage: &dspav1.ObjectStorage{
 				DisableHealthCheck: false,
 				Minio: &dspav1.Minio{
@@ -451,7 +447,6 @@ func TestManagementStateWorkflowControllerInvalidJSONRecovery(t *testing.T) {
 					Deploy: true,
 				},
 			},
-			MLMD: &dspav1.MLMD{Deploy: true},
 			ObjectStorage: &dspav1.ObjectStorage{
 				DisableHealthCheck: false,
 				Minio: &dspav1.Minio{
@@ -516,7 +511,6 @@ func TestWorkflowControllerConfigMapInjectsSSLCertDirWhenCABundlePresent(t *test
 					Deploy: true,
 				},
 			},
-			MLMD: &dspav1.MLMD{Deploy: true},
 			ObjectStorage: &dspav1.ObjectStorage{
 				DisableHealthCheck: false,
 				Minio: &dspav1.Minio{

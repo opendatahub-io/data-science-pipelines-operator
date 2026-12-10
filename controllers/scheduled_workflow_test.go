@@ -18,14 +18,20 @@ limitations under the License.
 package controllers
 
 import (
-	"github.com/opendatahub-io/data-science-pipelines-operator/controllers/config"
+	"context"
+	"encoding/json"
 	"testing"
 
 	dspav1 "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
+	"github.com/opendatahub-io/data-science-pipelines-operator/controllers/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestDeployScheduledWorkflow(t *testing.T) {
@@ -58,6 +64,8 @@ func TestDeployScheduledWorkflow(t *testing.T) {
 	// Enrich DSPA with name+namespace
 	dspa.Namespace = testNamespace
 	dspa.Name = testDSPAName
+	dspa.UID = "migrated-dspa"
+	dspa.SetGroupVersionKind(dspav1.GroupVersion.WithKind("DataSciencePipelinesApplication"))
 
 	// Create Context, Fake Controller and Params
 	ctx, params, reconciler := CreateNewTestObjects()
@@ -92,6 +100,62 @@ func TestDeployScheduledWorkflow(t *testing.T) {
 	scheduledWorkflowReady, err := reconciler.evaluateCondition(ctx, dspa, params.ScheduledWorkflowDefaultResourceName, config.ScheduledWorkflowReady)
 	assert.Equal(t, "Deploying", scheduledWorkflowReady.Reason)
 	assert.Nil(t, err)
+
+	dspa.Spec.Database.ExternalDB = &dspav1.ExternalDB{Host: "mysql.example.test", Port: "3306", DBName: "pipelines"}
+	dspa.Status.MLMDUpgrade = &dspav1.MLMDUpgradeStatus{
+		Phase: dspav1.MLMDUpgradeComplete,
+		Attempt: &dspav1.MLMDUpgradeAttempt{
+			DSPAUID: string(dspa.UID), DatabaseIdentity: mlmdDatabaseIdentity(dspa),
+			Scheduler: &dspav1.MLMDUpgradeDeployment{Replicas: 0},
+		},
+	}
+	// Cutover stages its scheduler with a managed zero in the apply history.
+	params.ScheduledWorkflowReplicas = ptr.To(int32(0))
+	require.NoError(t, reconciler.Apply(dspa, params, scheduledWorkflowDeploymentTemplate))
+	key := client.ObjectKeyFromObject(deployment)
+	readAppliedSpec := func() map[string]json.RawMessage {
+		t.Helper()
+		require.NoError(t, reconciler.Get(ctx, key, deployment))
+		var previous struct{ Spec map[string]json.RawMessage }
+		require.NoError(t, json.Unmarshal([]byte(deployment.Annotations[corev1.LastAppliedConfigAnnotation]), &previous))
+		return previous.Spec
+	}
+	require.Contains(t, readAppliedSpec(), "replicas")
+	assertScaleAfterReconcile := func(replicas int32) {
+		t.Helper()
+		require.NoError(t, reconciler.ReconcileScheduledWorkflow(dspa, params))
+		require.NotContains(t, readAppliedSpec(), "replicas")
+		require.Equal(t, ptr.To(replicas), deployment.Spec.Replicas)
+	}
+	assertScaleAfterReconcile(0)
+	assertScaleAfterReconcile(0)
+	for _, replicas := range []int32{1, 0, 2} {
+		base := deployment.DeepCopy()
+		deployment.Spec.Replicas = ptr.To(replicas)
+		require.NoError(t, reconciler.Patch(ctx, deployment, client.MergeFrom(base)))
+		assertScaleAfterReconcile(replicas)
+	}
+	require.NoError(t, reconciler.Delete(ctx, deployment))
+	assertScaleAfterReconcile(0)
+	assertScaleAfterReconcile(0)
+
+	// If another actor recreates the Deployment between the read and the
+	// create, a retry must keep the replacement's scale.
+	replacement := deployment.DeepCopy()
+	replacement.ResourceVersion = ""
+	replacement.UID = ""
+	replacement.Spec.Replicas = ptr.To(int32(2))
+	require.NoError(t, reconciler.Delete(ctx, deployment))
+	reconciler.Client = interceptor.NewClient(reconciler.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, options ...client.CreateOption) error {
+			if client.ObjectKeyFromObject(obj) == key {
+				require.NoError(t, cl.Create(ctx, replacement))
+			}
+			return cl.Create(ctx, obj, options...)
+		},
+	})
+	require.True(t, apierrors.IsAlreadyExists(reconciler.ReconcileScheduledWorkflow(dspa, params)))
+	assertScaleAfterReconcile(2)
 }
 
 // The scheduled workflow controller reaches the Kubernetes API through the configured

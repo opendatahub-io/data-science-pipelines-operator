@@ -39,6 +39,7 @@ import (
 	routev1 "github.com/openshift/api/route/v1"
 	tlspkg "github.com/openshift/controller-runtime-common/pkg/tls"
 	"go.uber.org/zap/zapcore"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -164,6 +165,13 @@ func initConfig(configPath string) error {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "mlmd-maintenance" {
+		if err := serveMLMDMaintenance(ctrl.SetupSignalHandler()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	var metricsAddr string
 	var metricsCertPath string
 	var metricsSecure bool
@@ -224,6 +232,10 @@ func main() {
 	}
 	dspSelector := labels.NewSelector().Add(*dspLabelReq)
 	dspFilter := cache.ByObject{Label: dspSelector}
+	mlmdJobLabel, err := labels.NewRequirement(config.MLMDCheckLabel, selection.Exists, nil)
+	if err != nil {
+		panic("failed to create MLMD Job label requirement: " + err.Error())
+	}
 
 	restCfg := ctrl.GetConfigOrDie()
 
@@ -282,6 +294,9 @@ func main() {
 		Cache: cache.Options{
 			DefaultTransform: stripManagedFields,
 			ByObject: map[client.Object]cache.ByObject{
+				&batchv1.Job{}: {
+					Label: labels.NewSelector().Add(*mlmdJobLabel),
+				},
 				// Limit the watches to only the pipelineversions.pipelines.kubeflow.org webhooks.
 				&admv1.ValidatingWebhookConfiguration{}: {
 					Field: fields.SelectorFromSet(fields.Set{"metadata.name": webhookConfigName}),

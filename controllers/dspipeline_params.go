@@ -46,8 +46,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-const MlmdIsRequired = "MLMD explicitly disabled in DSPA, but is a required component for DSP"
-
 // ErrManagedPipelinesImageUnset is returned by ExtractParams when managed pipelines is enabled
 // but neither spec.apiServer.managedPipelines.image nor operator Images.PipelinesComponents resolves to a real image.
 var ErrManagedPipelinesImageUnset = errors.New("managedPipelines init image not configured")
@@ -69,21 +67,20 @@ type DSPAParams struct {
 	SampleConfigJSON                      string
 	ScheduledWorkflow                     *dspa.ScheduledWorkflow
 	ScheduledWorkflowDefaultResourceName  string
+	ScheduledWorkflowReplicas             *int32
 	PersistenceAgent                      *dspa.PersistenceAgent
 	PersistentAgentDefaultResourceName    string
 	WorkflowControllerDefaultResourceName string
 	MariaDB                               *dspa.MariaDB
 	Minio                                 *dspa.Minio
 	MinioExternalRoute                    bool
-	MLMD                                  *dspa.MLMD
-	MlmdProxyDefaultResourceName          string
-	MlmdGrpcCertificateContents           string
-	MlmdGrpcPrivateKeyContents            string
 	WebhookName                           string
 	WorkflowController                    *dspa.WorkflowController
 	CustomKfpLauncherConfigMapData        string
 	APIServerWorkspaceJSON                string
 	WebhookAnnotations                    map[string]string
+	MLMDRuntimeDB                         *dspa.ExternalDB
+	managedDatabaseBootstrap              *DBConnection
 	DBConnection
 	ObjectStorageConnection
 	CredentialsMode           *dspa.CredentialsMode
@@ -376,12 +373,16 @@ func (p *DSPAParams) SetupDBParams(ctx context.Context, dsp *dspa.DataSciencePip
 
 	usingExternalDB := p.UsingExternalDB(dsp)
 	if usingExternalDB {
+		external := dsp.Spec.Database.ExternalDB
+		if p.MLMDRuntimeDB != nil {
+			external = p.MLMDRuntimeDB
+		}
 		// Assume validation for CR ensures these values exist
-		p.DBConnection.Host = dsp.Spec.Database.ExternalDB.Host
-		p.DBConnection.Port = dsp.Spec.Database.ExternalDB.Port
-		p.DBConnection.Username = dsp.Spec.Database.ExternalDB.Username
-		p.DBConnection.DBName = dsp.Spec.Database.ExternalDB.DBName
-		p.DBConnection.CredentialsSecret = dsp.Spec.Database.ExternalDB.PasswordSecret
+		p.DBConnection.Host = external.Host
+		p.DBConnection.Port = external.Port
+		p.DBConnection.Username = external.Username
+		p.DBConnection.DBName = external.DBName
+		p.DBConnection.CredentialsSecret = external.PasswordSecret
 
 		// Assume default external connection is tls enabled
 		// user can override this via CustomExtraParams field
@@ -397,7 +398,7 @@ func (p *DSPAParams) SetupDBParams(ctx context.Context, dsp *dspa.DataSciencePip
 
 		// Retreive DB Password from specified secret.  Ignore error if the secret simply doesn't exist (will be created later)
 		password, err := p.RetrieveSecret(ctx, client, p.DBConnection.CredentialsSecret.Name, p.DBConnection.CredentialsSecret.Key, log)
-		if err != nil && !apierrs.IsNotFound(err) {
+		if err != nil && (p.MLMDRuntimeDB != nil || !apierrs.IsNotFound(err)) {
 			log.Error(err, "Unexpected error encountered while fetching Database Secret")
 			return err
 		}
@@ -427,12 +428,9 @@ func (p *DSPAParams) SetupDBParams(ctx context.Context, dsp *dspa.DataSciencePip
 		setStringDefault(config.MariaDBName, &p.MariaDB.DBName)
 		setResourcesDefault(config.MariaDBResourceRequirements, &p.MariaDB.Resources)
 
-		p.DBConnection.Host = fmt.Sprintf(
-			"%s.%s.svc.cluster.local",
-			config.MariaDBHostPrefix+"-"+p.Name,
-			p.Namespace,
-		)
-		p.DBConnection.Port = config.MariaDBHostPort
+		endpoint := managedMariaDBEndpoint(dsp)
+		p.DBConnection.Host = endpoint.Host
+		p.DBConnection.Port = endpoint.Port
 		p.DBConnection.Username = p.MariaDB.Username
 		p.DBConnection.DBName = p.MariaDB.DBName
 		// By Default OOB mariadb is not tls enabled
@@ -465,6 +463,23 @@ func (p *DSPAParams) SetupDBParams(ctx context.Context, dsp *dspa.DataSciencePip
 		p.DBConnection.Password = dbPassword
 		decodedPasswordBytes, _ := base64.StdEncoding.DecodeString(dbPassword)
 		p.DBConnection.DecodedPassword = string(decodedPasswordBytes)
+		if p.MLMDRuntimeDB != nil {
+			bootstrap := p.DBConnection
+			p.managedDatabaseBootstrap = &bootstrap
+			binding := p.MLMDRuntimeDB
+			pass, err := p.RetrieveSecret(ctx, client, binding.PasswordSecret.Name, binding.PasswordSecret.Key, log)
+			if err != nil {
+				return fmt.Errorf("read managed database runtime credentials: %w", err)
+			}
+			p.DBConnection.Username = binding.Username
+			p.DBConnection.CredentialsSecret = binding.PasswordSecret
+			p.DBConnection.Password = pass
+			decoded, err := base64.StdEncoding.DecodeString(pass)
+			if err != nil {
+				return fmt.Errorf("decode managed database runtime credentials: %w", err)
+			}
+			p.DBConnection.DecodedPassword = string(decoded)
+		}
 	}
 
 	// User specified custom Extra parameters will always take precedence.
@@ -627,46 +642,6 @@ func (p *DSPAParams) SetupObjectParams(ctx context.Context, dsp *dspa.DataScienc
 
 }
 
-func (p *DSPAParams) SetupMLMD(dsp *dspa.DataSciencePipelinesApplication, log logr.Logger) error {
-	if p.MLMD == nil {
-		log.Info("MLMD not specified, but is a required component for Pipelines. Including MLMD with default specs.")
-		p.MLMD = &dspa.MLMD{
-			Deploy: true,
-			Envoy: &dspa.Envoy{
-				DeployRoute: true,
-			},
-		}
-	} else if !p.MLMD.Deploy {
-		return errors.New(MlmdIsRequired)
-	}
-
-	if p.MLMD != nil {
-		if p.MLMD.Envoy == nil {
-			p.MLMD.Envoy = &dspa.Envoy{
-				Image:       config.ResolveImage(config.MlmdEnvoyImagePath),
-				DeployRoute: true,
-			}
-		}
-		if p.MLMD.GRPC == nil {
-			p.MLMD.GRPC = &dspa.GRPC{
-				Image: config.ResolveImage(config.MlmdGRPCImagePath),
-			}
-		}
-
-		mlmdEnvoyImageFromConfig := config.ResolveImage(config.MlmdEnvoyImagePath)
-		mlmdGRPCImageFromConfig := config.ResolveImage(config.MlmdGRPCImagePath)
-
-		setStringDefault(mlmdEnvoyImageFromConfig, &p.MLMD.Envoy.Image)
-		setStringDefault(mlmdGRPCImageFromConfig, &p.MLMD.GRPC.Image)
-
-		setResourcesDefault(config.MlmdEnvoyResourceRequirements, &p.MLMD.Envoy.Resources)
-		setResourcesDefault(config.MlmdGRPCResourceRequirements, &p.MLMD.GRPC.Resources)
-
-		setStringDefault(config.MlmdGrpcPort, &p.MLMD.GRPC.Port)
-	}
-	return nil
-}
-
 func (p *DSPAParams) SetupOwner(dsp *dspa.DataSciencePipelinesApplication) {
 	p.IncludeOwnerReference = config.GetBoolConfigWithDefault(config.ApiServerIncludeOwnerReferenceConfigName, config.DefaultApiServerIncludeOwnerReferenceConfigName)
 
@@ -781,20 +756,6 @@ func ensureManagedPipelinesVolumeSizeLimit(mp *dspa.ManagedPipelinesSpec) error 
 	return nil
 }
 
-func (p *DSPAParams) LoadMlmdCertificates(ctx context.Context, client client.Client) (bool, error) {
-	secret, err := util.GetSecret(ctx, "ds-pipeline-metadata-grpc-tls-certs-"+p.Name, p.Namespace, client)
-	if err != nil {
-		if apierrs.IsNotFound(err) {
-			return false, nil
-		} else {
-			return false, err
-		}
-	}
-	p.MlmdGrpcCertificateContents = strings.ReplaceAll(string(secret.Data["tls.crt"]), "\n", "\\n")
-	p.MlmdGrpcPrivateKeyContents = strings.ReplaceAll(string(secret.Data["tls.key"]), "\n", "\\n")
-	return true, nil
-}
-
 func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePipelinesApplication, client client.Client, loggr logr.Logger) error {
 	p.Name = dsp.Name
 	p.Namespace = dsp.Namespace
@@ -838,8 +799,6 @@ func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePip
 	p.Minio = dsp.Spec.ObjectStorage.Minio.DeepCopy()
 	p.MinioExternalRoute = p.ExternalRouteEnabled(dsp)
 	p.KubeRBACProxy = config.ResolveImage(config.KubeRBACProxyImagePath)
-	p.MLMD = dsp.Spec.MLMD.DeepCopy()
-	p.MlmdProxyDefaultResourceName = mlmdProxyDefaultResourceNamePrefix + dsp.Name
 	p.CustomCABundleRootMountPath = config.CustomCABundleRootMountPath
 	p.PiplinesCABundleMountPath = config.GetCABundleFileMountPath()
 	p.PodToPodTLS = false
@@ -1224,12 +1183,7 @@ func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePip
 		setResourcesDefault(config.WorkflowControllerResourceRequirements, &p.WorkflowController.Resources)
 	}
 
-	err := p.SetupMLMD(dsp, log)
-	if err != nil {
-		return err
-	}
-
-	err = p.SetupDBParams(ctx, dsp, client, log)
+	err := p.SetupDBParams(ctx, dsp, client, log)
 	if err != nil {
 		return err
 	}

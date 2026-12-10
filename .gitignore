@@ -8,6 +8,7 @@
 bin
 testbin/*
 tmp/
+build-logs/
 Dockerfile.cross
 
 # Test binary, build with `go test -c`
@@ -35,3 +36,5 @@ Dockerfile.cross
 __pycache__/
 *.py[cod]
 *$py.class
+/proposals/rhai-149737-mlmd-implementation-plan.md
+/proposals/rhai-149737-mlmd-cutover.md
