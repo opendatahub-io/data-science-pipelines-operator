@@ -40,6 +40,8 @@ DSPA_PATH="${GIT_WORKSPACE}/tests/resources/dspa-lite.yaml"
 DSPA_EXTERNAL_PATH="${GIT_WORKSPACE}/tests/resources/dspa-external-lite.yaml"
 DSPA_K8S_PATH="${GIT_WORKSPACE}/tests/resources/dspa-k8s.yaml"
 DSPA_MLFLOW_PATH="${GIT_WORKSPACE}/tests/resources/dspa-mlflow-lite.yaml"
+DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE="test-dspa-custom-sa"
+DSPA_CUSTOM_SERVICE_ACCOUNTS_PATH="${GIT_WORKSPACE}/tests/resources/dspa-custom-service-accounts.yaml"
 DSPA_MLFLOW_NAME="test-dspa-mlflow"
 MLFLOW_NAMESPACE="${MLFLOW_NAMESPACE:-opendatahub}"
 MLFLOW_CA_BUNDLE_NAME="${MLFLOW_CA_BUNDLE_NAME:-mlflow-ca-bundle}"
@@ -484,7 +486,7 @@ apply_pip_server_configmap() {
   echo "---------------------------------"
   echo "Apply PIP Server ConfigMap"
   echo "---------------------------------"
-  for ns in $DSPA_NAMESPACE $DSPA_K8S_NAMESPACE $DSPA_MLFLOW_NAMESPACE; do
+  for ns in $DSPA_NAMESPACE $DSPA_K8S_NAMESPACE $DSPA_MLFLOW_NAMESPACE $DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE; do
     echo "Applying ConfigMap in namespace: $ns"
     ( cd "${GIT_WORKSPACE}/.github/resources/pypiserver/base" && kubectl apply -f "$RESOURCES_DIR_PYPI/nginx-tls-config.yaml" -n "$ns" )
   done
@@ -520,6 +522,122 @@ run_tests_dspa_k8s() {
     verify_kind_webhook_tls=true
   fi
   ( cd $GIT_WORKSPACE && make integrationtest INTTEST_VERIFY_KIND_WEBHOOK_TLS="$verify_kind_webhook_tls" OPERATOR_NS="$OPERATOR_NS" K8SAPISERVERHOST=${K8SAPISERVERHOST} DSPANAMESPACE=${DSPA_K8S_NAMESPACE} DSPAPATH=${DSPA_K8S_PATH} ENDPOINT_TYPE=${ENDPOINT_TYPE} INTTEST_AWF_MANAGEMENT_STATE=${AWF_MANAGEMENT_STATE} INTTEST_SKIP_DEPLOY=${SKIP_DEPLOY} INTTEST_SKIP_CLEANUP=${SKIP_CLEANUP})
+}
+
+run_tests_dspa_custom_service_accounts() {
+  echo "---------------------------------"
+  echo "Run tests for DSPA with custom pipeline runner ServiceAccounts"
+  echo "---------------------------------"
+  if [ "$SKIP_DEPLOY" = true ]; then
+    # With --skip-deploy the setup block never provisioned this fixture. Reuse
+    # it when a previous run left it in place; otherwise there is nothing to
+    # attach the suite to, so skip it. Skip only on a confirmed NotFound:
+    # other lookup failures (timeout, Forbidden) must fail the suite, not
+    # silently skip it.
+    fixture_missing() {
+      local lookup_err
+      if kubectl get "$@" -o name >/dev/null 2>/tmp/dspo-fixture-lookup.err; then
+        return 1
+      fi
+      lookup_err=$(cat /tmp/dspo-fixture-lookup.err)
+      case "$lookup_err" in
+        *NotFound*) return 0 ;;
+        *)
+          echo "Failed to look up $*: $lookup_err" >&2
+          exit 1
+          ;;
+      esac
+    }
+    if fixture_missing namespace "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE" \
+       || fixture_missing dspa test-dspa-custom-sa -n "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE"; then
+      echo "Skipping custom ServiceAccounts suite: --skip-deploy set and fixture not found"
+      return 0
+    fi
+  fi
+  create_dspa_custom_service_accounts_namespace
+  # The custom default ServiceAccount and the extra allowlisted one are
+  # user-managed: pre-create them with the same permissions the DSPO-managed
+  # runner Role grants (config/internal/apiserver/default/role_pipeline-runner.yaml.tmpl),
+  # mirroring the customer contract. Every run in the full suite uses the
+  # custom default ServiceAccount, so it must exist before the suite deploys
+  # the DSPA.
+  kubectl create serviceaccount custom-default-service-account -n "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+  kubectl create serviceaccount custom-allowlisted-service-account -n "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+  for sa in custom-default-service-account custom-allowlisted-service-account; do
+    kubectl apply -n "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE" -f - <<RBAC
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: "runner-rbac-$sa"
+rules:
+  - apiGroups: [""]
+    resources: [secrets, configmaps]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [persistentvolumes, persistentvolumeclaims]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshots]
+    verbs: [create, delete, get]
+  - apiGroups: [argoproj.io]
+    resources: [workflowtaskresults]
+    verbs: [create, patch]
+  - apiGroups: [argoproj.io]
+    resources: [workflows]
+    verbs: [get, list, watch, update, patch]
+  - apiGroups: [""]
+    resources: [pods, pods/log, services]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: ["", apps, extensions]
+    resources: [deployments, replicasets]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [kubeflow.org]
+    resources: [scheduledworkflows, scheduledworkflows/finalizers]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [ray.io]
+    resources: [rayclusters, rayjobs, rayservices]
+    verbs: [create, get, list, patch, delete]
+  - apiGroups: [workload.codeflare.dev]
+    resources: [appwrappers, appwrappers/finalizers, appwrappers/status]
+    verbs: [create, delete, deletecollection, get, list, patch, update, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: [get, list]
+  - apiGroups: [route.openshift.io]
+    resources: [routes]
+    verbs: [get, list]
+  - apiGroups: [serving.kserve.io]
+    resources: [inferenceservices]
+    verbs: [create, get, list, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: "runner-rbac-$sa"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: "runner-rbac-$sa"
+subjects:
+  - kind: ServiceAccount
+    name: "$sa"
+RBAC
+  done
+
+(
+    cd "$GIT_WORKSPACE" && make integrationtest OPERATOR_NS="$OPERATOR_NS" K8SAPISERVERHOST="$K8SAPISERVERHOST" DSPANAMESPACE="$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE" DSPAPATH="$DSPA_CUSTOM_SERVICE_ACCOUNTS_PATH" ENDPOINT_TYPE="$ENDPOINT_TYPE" INTTEST_AWF_MANAGEMENT_STATE="$AWF_MANAGEMENT_STATE" INTTEST_SKIP_DEPLOY="$SKIP_DEPLOY" INTTEST_SKIP_CLEANUP="$SKIP_CLEANUP"
+  )
+}
+
+create_dspa_custom_service_accounts_namespace() {
+  echo "---------------------------------"
+  echo "Create Namespace for DSPA with custom pipeline runner ServiceAccounts"
+  echo "---------------------------------"
+  kubectl get namespace $DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE >/dev/null 2>&1 || \
+  kubectl create namespace $DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE
 }
 
 deploy_dspa_mlflow() {
@@ -650,6 +768,7 @@ remove_namespace_created_for_rhoai() {
   kubectl delete projects $DSPA_NAMESPACE --now || true
   kubectl delete projects $DSPA_EXTERNAL_NAMESPACE --now || true
   kubectl delete projects $DSPA_K8S_NAMESPACE --now || true
+  kubectl delete projects $DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE --now || true
   kubectl delete projects $RUSTFS_NAMESPACE --now || true
   kubectl delete projects $MARIADB_NAMESPACE --now || true
   kubectl delete projects $PYPISERVER_NAMESPACE --now || true
@@ -675,6 +794,7 @@ setup_kind_requirements() {
   create_namespace_dspa_external_connections
   create_dspa_k8s_namespace
   create_dspa_mlflow_namespace
+  create_dspa_custom_service_accounts_namespace
   apply_mariadb_rustfs_secrets_configmaps_external_namespace
   # Kind has no OpenShift service-ca. Mint the proxy TLS secrets the always-on
   # kube-rbac-proxy-metrics sidecar mounts (ds-pipelines-proxy-tls-<dspa>).
@@ -682,6 +802,7 @@ setup_kind_requirements() {
   configure_kind_service_ca "$DSPA_EXTERNAL_NAMESPACE" "$DSPA_EXTERNAL_NAME"
   configure_kind_service_ca "$DSPA_K8S_NAMESPACE" "$DSPA_K8S_NAME"
   configure_kind_service_ca "$DSPA_MLFLOW_NAMESPACE" "$DSPA_MLFLOW_NAME"
+  configure_kind_service_ca "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE" "test-dspa-custom-sa"
   apply_pip_server_configmap
 }
 
@@ -702,6 +823,7 @@ setup_openshift_ci_requirements() {
   create_namespace_dspa_external_connections
   create_dspa_k8s_namespace
   create_dspa_mlflow_namespace
+  create_dspa_custom_service_accounts_namespace
   apply_mariadb_rustfs_secrets_configmaps_external_namespace
   apply_pip_server_configmap
 }
@@ -717,6 +839,7 @@ setup_rhoai_requirements() {
   create_namespace_dspa_external_connections
   create_dspa_k8s_namespace
   create_dspa_mlflow_namespace
+  create_dspa_custom_service_accounts_namespace
   apply_mariadb_rustfs_secrets_configmaps_external_namespace
   apply_pip_server_configmap
 }
@@ -933,6 +1056,7 @@ fi
 run_tests
 run_tests_dspa_k8s
 run_tests_dspa_external_connections
+run_tests_dspa_custom_service_accounts
 
 if [ "$MODULAR" = true ]; then
   export KUBECONFIG="${KUBECONFIGPATH:-${KUBECONFIG:-$HOME/.kube/config}}"
