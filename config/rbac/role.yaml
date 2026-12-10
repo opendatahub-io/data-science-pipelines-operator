@@ -13,11 +13,9 @@ rules:
   resources:
   - configmaps
   - persistentvolumeclaims
-  - persistentvolumes
   - pods
   - pods/exec
   - pods/log
-  - secrets
   - serviceaccounts
   - services
   verbs:
@@ -43,6 +41,17 @@ rules:
   verbs:
   - get
   - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - update
   - watch
 - apiGroups:
   - ""
@@ -231,6 +240,15 @@ rules:
   - datasciencepipelinesapplications.opendatahub.io
   resources:
   - datasciencepipelinesapplications
+  verbs:
+  - delete
+  - get
+  - list
+  - update
+  - watch
+- apiGroups:
+  - datasciencepipelinesapplications.opendatahub.io
+  resources:
   - datasciencepipelinesapplications/api
   verbs:
   - create
@@ -244,6 +262,7 @@ rules:
   - datasciencepipelinesapplications.opendatahub.io
   resources:
   - datasciencepipelinesapplications/finalizers
+  - datasciencepipelinesapplications/status
   verbs:
   - update
 - apiGroups:
@@ -252,14 +271,6 @@ rules:
   - datasciencepipelinesapplications/metrics
   verbs:
   - get
-- apiGroups:
-  - datasciencepipelinesapplications.opendatahub.io
-  resources:
-  - datasciencepipelinesapplications/status
-  verbs:
-  - get
-  - patch
-  - update
 - apiGroups:
   - image.openshift.io
   resources:
@@ -371,7 +382,6 @@ rules:
   - rbac.authorization.k8s.io
   resources:
   - clusterrolebindings
-  - clusterroles
   verbs:
   - create
   - delete
@@ -391,9 +401,39 @@ rules:
   - ds-pipeline-argo-binding
   resources:
   - clusterrolebindings
-  - clusterroles
   - rolebindings
   - roles
+  verbs:
+  - delete
+  - get
+  - update
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - clusterroles
+  verbs:
+  - create
+  - list
+  - watch
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - argo-aggregate-to-admin
+  - argo-aggregate-to-edit
+  - argo-aggregate-to-view
+  - argo-cluster-role
+  resources:
+  - clusterroles
+  verbs:
+  - delete
+  - get
+  - update
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - ds-pipelines-webhook
+  resources:
+  - clusterroles
   verbs:
   - delete
   - get
