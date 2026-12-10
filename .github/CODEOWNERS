@@ -1,0 +1,5 @@
+# API contract configuration requires owner review (RHOAIENG-103184).
+# The opendatahub-io team applies upstream; the red-hat-data-services team
+# applies to the downstream mirror (the other org's team is ignored there).
+.github/workflows/api-contract.yml @opendatahub-io/data-science-pipelines-maintainers @red-hat-data-services/data-science-pipelines-owners
+.rhoai/ @opendatahub-io/data-science-pipelines-maintainers @red-hat-data-services/data-science-pipelines-owners
