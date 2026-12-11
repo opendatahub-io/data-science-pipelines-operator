@@ -155,6 +155,7 @@ func TestPostgreSQLConnectionError(t *testing.T) {
 		{&pgconn.PgError{Code: "42501"}, `role cannot connect to database "pipelines"`},
 		{&tls.CertificateVerificationError{}, "TLS negotiation or certificate verification failed"},
 		{fmt.Errorf("failed to write startup message: remote error: tls: protocol version not supported"), "TLS protocol version mismatch. The endpoint must support TLS 1.2 or newer."},
+		{fmt.Errorf("failed to write startup message: tls: server selected unsupported protocol version 301"), "TLS protocol version mismatch. The endpoint must support TLS 1.2 or newer."},
 		{context.DeadlineExceeded, "timed out"},
 	} {
 		t.Run(tt.want, func(t *testing.T) {
