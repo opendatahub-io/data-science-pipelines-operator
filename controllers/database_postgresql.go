@@ -253,12 +253,14 @@ func postgreSQLConnectionError(err error, database string) error {
 		}
 	}
 	// pgx can surface TLS handshake errors during the PostgreSQL startup write.
-	if strings.Contains(err.Error(), "tls: protocol version not supported") {
+	message := err.Error()
+	if strings.Contains(message, "tls: protocol version not supported") ||
+		strings.Contains(message, "tls: server selected unsupported protocol version") {
 		return errors.New("PostgreSQL TLS protocol version mismatch. The endpoint must support TLS 1.2 or newer.")
 	}
 	var certErr *tls.CertificateVerificationError
 	// pgx reports a server's refusal to negotiate TLS as an untyped error.
-	if errors.As(err, &certErr) || strings.Contains(err.Error(), "tls error:") {
+	if errors.As(err, &certErr) || strings.Contains(message, "tls error:") {
 		return errors.New("PostgreSQL TLS negotiation or certificate verification failed")
 	}
 	return fmt.Errorf("could not connect to PostgreSQL database %q", database)
