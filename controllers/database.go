@@ -218,16 +218,16 @@ func (r *DSPAReconciler) isDatabaseAccessible(dsp *dspav1.DataSciencePipelinesAp
 
 	decodePass, _ := b64.StdEncoding.DecodeString(params.DBConnection.Password)
 	dbConnectionTimeout := config.GetDurationConfigWithDefault(config.DBConnectionTimeoutConfigName, config.DefaultDBConnectionTimeout)
+	if params.DBConnection.Engine == dspav1.DatabaseEnginePostgreSQL {
+		err := checkPostgreSQL(params.DBConnection, string(decodePass), params.DBConnection.PostgreSQLOptions, params.APICustomPemCerts, dbConnectionTimeout)
+		return err == nil, err
+	}
 
 	var extraParamsJson map[string]string
 	err := json.Unmarshal([]byte(params.DBConnection.ExtraParams), &extraParamsJson)
 	if err != nil {
 		log.Info(fmt.Sprintf("Could not parse tls config in ExtraParams, if setting CustomExtraParams, ensure the JSON string is well-formed. Error: %v", err))
 		return false, err
-	}
-	if params.DBConnection.Engine == dspav1.DatabaseEnginePostgreSQL {
-		err := checkPostgreSQL(params.DBConnection, string(decodePass), extraParamsJson, params.APICustomPemCerts, dbConnectionTimeout)
-		return err == nil, err
 	}
 
 	// tls can be true, false, skip-verify, or preferred.

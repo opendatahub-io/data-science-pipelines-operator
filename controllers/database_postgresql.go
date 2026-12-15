@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -93,20 +95,13 @@ func (db *DBConnection) setupPostgreSQL(database *dspav1.Database) error {
 		}
 	}
 
-	extraParams, err := json.Marshal(options)
-	if err != nil {
-		return err
-	}
-	db.ExtraParams = string(extraParams)
+	db.PostgreSQLOptions = options
 	return nil
 }
 
 func (p *DSPAParams) setAPIServerPostgreSQLConfig() error {
 	db := p.DBConnection
-	var options map[string]string
-	if err := json.Unmarshal([]byte(db.ExtraParams), &options); err != nil {
-		return fmt.Errorf("decode PostgreSQL connection options: %w", err)
-	}
+	options := db.PostgreSQLOptions
 	options["search_path"] = pgx.Identifier{db.Schema}.Sanitize()
 	if options["sslmode"] == "verify-full" {
 		options["sslrootcert"] = "system"
@@ -227,7 +222,14 @@ func postgreSQLSchemaCheckResult(db DBConnection, canUseSchema, canCreateInSchem
 	case errors.Is(err, pgx.ErrNoRows):
 		return fmt.Errorf("PostgreSQL schema %q does not exist in database %q", db.Schema, db.DBName)
 	case err != nil:
-		return fmt.Errorf("could not check PostgreSQL schema %q in database %q", db.Schema, db.DBName)
+		const message = "could not check PostgreSQL schema %q in database %q"
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+			return fmt.Errorf(message+" (SQLSTATE %s)", db.Schema, db.DBName, pgErr.Code)
+		}
+		if cause := postgreSQLTransportCause(err); cause != nil {
+			return fmt.Errorf(message+": %w", db.Schema, db.DBName, cause)
+		}
+		return fmt.Errorf(message, db.Schema, db.DBName)
 	case !canUseSchema:
 		return fmt.Errorf("PostgreSQL role requires USAGE on schema %q in database %q", db.Schema, db.DBName)
 	case !canCreateInSchema:
@@ -238,6 +240,7 @@ func postgreSQLSchemaCheckResult(db DBConnection, canUseSchema, canCreateInSchem
 }
 
 func postgreSQLConnectionError(err error, database string) error {
+	const message = "could not connect to PostgreSQL database %q"
 	if errors.Is(err, context.DeadlineExceeded) || pgconn.Timeout(err) {
 		return fmt.Errorf("PostgreSQL connection to database %q timed out", database)
 	}
@@ -250,18 +253,39 @@ func postgreSQLConnectionError(err error, database string) error {
 			return fmt.Errorf("PostgreSQL database %q does not exist", database)
 		case pgErr.Code == "42501":
 			return fmt.Errorf("PostgreSQL role cannot connect to database %q", database)
+		default:
+			return fmt.Errorf(message+" (SQLSTATE %s)", database, pgErr.Code)
 		}
 	}
 	// pgx can surface TLS handshake errors during the PostgreSQL startup write.
-	message := err.Error()
-	if strings.Contains(message, "tls: protocol version not supported") ||
-		strings.Contains(message, "tls: server selected unsupported protocol version") {
+	errText := err.Error()
+	if strings.Contains(errText, "tls: protocol version not supported") ||
+		strings.Contains(errText, "tls: server selected unsupported protocol version") {
 		return errors.New("PostgreSQL TLS protocol version mismatch. The endpoint must support TLS 1.2 or newer.")
 	}
 	var certErr *tls.CertificateVerificationError
 	// pgx reports a server's refusal to negotiate TLS as an untyped error.
-	if errors.As(err, &certErr) || strings.Contains(message, "tls error:") {
+	if errors.As(err, &certErr) || strings.Contains(errText, "tls error:") {
 		return errors.New("PostgreSQL TLS negotiation or certificate verification failed")
 	}
-	return fmt.Errorf("could not connect to PostgreSQL database %q", database)
+	if cause := postgreSQLTransportCause(err); cause != nil {
+		return fmt.Errorf(message+": %w", database, cause)
+	}
+	return fmt.Errorf(message, database)
+}
+
+// Extract the transport error without including pgx's connection or query context in status.
+func postgreSQLTransportCause(err error) error {
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled, io.EOF, io.ErrUnexpectedEOF, net.ErrClosed} {
+		if errors.Is(err, cause) {
+			return cause
+		}
+	}
+	if netErr, ok := errors.AsType[*net.OpError](err); ok {
+		return netErr
+	}
+	if dnsErr, ok := errors.AsType[*net.DNSError](err); ok {
+		return dnsErr
+	}
+	return nil
 }

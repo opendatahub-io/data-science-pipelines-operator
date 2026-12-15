@@ -474,6 +474,9 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 
 	requeueTime := config.GetDurationConfigWithDefault(config.RequeueTimeConfigName, config.DefaultRequeueTime)
 
+	// Hold PostgreSQL workloads until the rebased API server and MLMD removal are integrated.
+	params.postgreSQLWorkloadsGated = params.usingPostgreSQL(dspa)
+
 	// ExtractParams resolves CR fields, operator config, and cluster references before any component
 	// reconciles. Failures here block the whole reconcile; we surface them on APIServerReady
 	// and the API server is the first workload that consumes these parameters—without inventing a
@@ -524,9 +527,7 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	managedPipelinesRequeue := false
 
 	if dspaPrereqsReady {
-		// The current operands have MySQL-only configuration. Hold PostgreSQL
-		// DSPAs here until the rebased API server and MLMD removal are integrated.
-		if params.DBConnection.Engine == dspav1.DatabaseEnginePostgreSQL {
+		if params.postgreSQLWorkloadsGated {
 			err := errors.New("PostgreSQL pipeline workloads require the DSP rebase and MLMD removal")
 			r.setStatusAsNotReady(config.APIServerReady, err, dspaStatus.SetApiServerStatus)
 			dspaStatus.SetDSPANotReady(err, config.FailingToDeploy)
