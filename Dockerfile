@@ -16,6 +16,7 @@ RUN GOTOOLCHAIN=local go mod download
 
 # Copy the go source
 COPY main.go main.go
+COPY mlmd_maintenance.go mlmd_maintenance.go
 COPY tls_profile.go tls_profile.go
 COPY api/ api/
 COPY controllers/ controllers/

@@ -517,44 +517,6 @@ func TestAPIServerDeploymentTemplate_TLS13_NoCipherFlag(t *testing.T) {
 	}
 }
 
-func TestMLMetadataEnvoyDeploymentTemplate_TLSFlagsPresent(t *testing.T) {
-	// Verify the ML Metadata Envoy deployment applies TLS flags to kube-rbac-proxy.
-	ctx, params, reconciler := CreateNewTestObjects()
-	dspa := testutil.CreateEmptyDSPA()
-	dspa.Spec.MLMD = &dspav1.MLMD{Deploy: true}
-	dspa.Name = "testdspa"
-	dspa.Namespace = "testnamespace"
-
-	// Pre-set TLS profile before ExtractParams so the resolver runs.
-	params.TLSProfileSpec = intermediateProfile
-	params.TLSProfileSpec.Groups = []configv1.TLSGroup{configv1.TLSGroupSecP256r1, configv1.TLSGroupX25519}
-	params.TLSAdherence = configv1.TLSAdherencePolicyStrictAllComponents
-
-	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
-	require.NotNil(t, params.KubeRBACProxyTLS)
-
-	src, err := config.PathTemplateSource(reconciler.TemplatesPath+"ml-metadata/metadata-envoy.deployment.yaml.tmpl", params)
-	require.NoError(t, err)
-	objs, err := src.Parse()
-	require.NoError(t, err)
-	require.Len(t, objs, 1)
-
-	// The metadata-envoy deployment has a single kube-rbac-proxy sidecar.
-	args := getContainerArgs(t, objs[0], "kube-rbac-proxy")
-	assert.Contains(t, args, "--tls-min-version=VersionTLS12",
-		"kube-rbac-proxy must have --tls-min-version flag")
-	// Intermediate profile has TLS 1.2 ciphers.
-	found := false
-	for _, a := range args {
-		if strings.HasPrefix(a, "--tls-cipher-suites=") {
-			found = true
-			assert.NotEqual(t, "--tls-cipher-suites=", a, "cipher suites must not be empty")
-		}
-	}
-	assert.True(t, found, "kube-rbac-proxy must have --tls-cipher-suites flag")
-	assert.Contains(t, args, "--tls-curve-preferences=23,29")
-}
-
 func TestAPIServerDeploymentTemplate_NoTLSProfile_FlagsAbsent(t *testing.T) {
 	ctx, params, reconciler := CreateNewTestObjects()
 	dspa := dspaWithRoute()

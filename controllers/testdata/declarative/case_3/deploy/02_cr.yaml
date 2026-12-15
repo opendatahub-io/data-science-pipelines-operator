@@ -14,8 +14,6 @@ spec:
     argoDriverImage: argodriverimage:test3
   persistenceAgent: {}
   scheduledWorkflow: {}
-  mlmd:
-    deploy: true
   database:
     externalDB:
       host: testdbhost3

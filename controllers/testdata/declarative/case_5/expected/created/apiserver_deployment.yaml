@@ -93,20 +93,12 @@ spec:
               value: "launcherimage:test5"
             - name: V2_DRIVER_IMAGE
               value: "driverimage:test5"
-            - name: METADATA_GRPC_SERVICE_SERVICE_HOST
-              value: "ds-pipeline-metadata-grpc-testdsp5.default.svc.cluster.local"
-            - name: METADATA_GRPC_SERVICE_SERVICE_PORT
-              value: "8080"
             - name: ML_PIPELINE_SERVICE_HOST
               value: ds-pipeline-testdsp5.default.svc.cluster.local
             - name: ML_PIPELINE_SERVICE_PORT_GRPC
               value: "8887"
             - name: SIGNED_URL_EXPIRY_TIME_SECONDS
               value: "60"
-            - name: METADATA_TLS_ENABLED
-              value: "true"
-            - name: METADATA_SERVICE_NAME
-              value: "ds-pipeline-metadata-grpc-testdsp5"
             - name: EXECUTIONTYPE
               value: Workflow
             - name: DB_DRIVER_NAME

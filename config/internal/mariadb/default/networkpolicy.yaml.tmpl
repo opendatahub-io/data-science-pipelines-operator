@@ -24,10 +24,6 @@ spec:
            matchLabels:
              app: {{.APIServerDefaultResourceName}}
              component: data-science-pipelines
-        - podSelector:
-            matchLabels:
-              app: ds-pipeline-metadata-grpc-{{.Name}}
-              component: data-science-pipelines
 
   policyTypes:
     - Ingress

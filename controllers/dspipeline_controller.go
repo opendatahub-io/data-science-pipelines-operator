@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 	routev1 "github.com/openshift/api/route/v1"
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -46,6 +48,8 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -84,6 +88,8 @@ type DSPAReconciler struct {
 	MLflowEndpointCacheTTL time.Duration
 	mlflowEndpointCache    map[string]mlflowEndpointCacheEntry
 	mlflowEndpointCacheMu  sync.RWMutex
+	mlmdPreflightMu        sync.Mutex
+	mlmdRESTConfig         *rest.Config
 }
 
 type mlflowEndpointCacheEntry struct {
@@ -217,9 +223,17 @@ func (r *DSPAReconciler) ApplyAll(owner mf.Owner, params *DSPAParams, templates 
 }
 
 func (r *DSPAReconciler) Apply(owner mf.Owner, params *DSPAParams, template string, fns ...mf.Transformer) error {
+	tmplManifest, err := r.renderOwnedManifest(owner, params, template, fns...)
+	if err != nil {
+		return err
+	}
+	return tmplManifest.Apply()
+}
+
+func (r *DSPAReconciler) renderOwnedManifest(owner mf.Owner, params *DSPAParams, template string, fns ...mf.Transformer) (mf.Manifest, error) {
 	tmplManifest, err := config.Manifest(r.Client, r.TemplatesPath+template, params)
 	if err != nil {
-		return fmt.Errorf("error loading template (%s) yaml: %w", template, err)
+		return mf.Manifest{}, fmt.Errorf("error loading template (%s) yaml: %w", template, err)
 	}
 
 	// Apply the owner injection transformation
@@ -230,17 +244,10 @@ func (r *DSPAReconciler) Apply(owner mf.Owner, params *DSPAParams, template stri
 		util.AddDeploymentPodLabelTransformer(config.DSPVersionk8sLabel, params.DSPVersion),
 	)
 	if err != nil {
-		return err
+		return mf.Manifest{}, err
 	}
 
-	// Apply dsp-version labels to all manifests
-	tmplManifest, err = tmplManifest.Transform(fns...)
-	if err != nil {
-		return err
-	}
-
-	// Apply the manifest
-	return tmplManifest.Apply()
+	return tmplManifest.Transform(fns...)
 }
 
 func (r *DSPAReconciler) ApplyWithoutOwner(params *DSPAParams, template string, fns ...mf.Transformer) error {
@@ -315,6 +322,7 @@ func (r *DSPAReconciler) DeleteResourceIfItExists(ctx context.Context, obj clien
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list
+//+kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=list
 //+kubebuilder:rbac:groups=core,resources=secrets;configmaps;services;serviceaccounts;persistentvolumes;persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings,verbs=get;list;watch;create;update;delete
@@ -330,6 +338,7 @@ func (r *DSPAReconciler) DeleteResourceIfItExists(ctx context.Context, obj clien
 //+kubebuilder:rbac:groups=ray.io,resources=rayclusters;rayjobs;rayservices,verbs=create;get;list;patch;delete
 //+kubebuilder:rbac:groups=serving.kserve.io,resources=inferenceservices,verbs=create;get;list;patch;delete
 //+kubebuilder:rbac:groups=authorization.k8s.io,resources=subjectaccessreviews,verbs=create
+//+kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=list
 //+kubebuilder:rbac:groups=authentication.k8s.io,resources=tokenreviews,verbs=create
 //+kubebuilder:rbac:groups=image.openshift.io,resources=imagestreamtags,verbs=get
 //+kubebuilder:rbac:groups=config.openshift.io,resources=apiservers,verbs=get;list;watch
@@ -350,18 +359,6 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 
 	log.V(1).Info("DataSciencePipelinesApplication Reconciler called.")
 
-	params := &DSPAParams{
-		WebhookAnnotations: r.WebhookAnnotations,
-	}
-	params.ResolveMLflowEndpoint = r.retrieveMLflowEndpointCached
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
-	params.ResolvePlatformVersion = func(ctx context.Context) (string, error) {
-		return resolvePlatformVersion(ctx, reader)
-	}
-
 	dspa := &dspav1.DataSciencePipelinesApplication{}
 	err := r.Get(ctx, req.NamespacedName, dspa)
 	if err != nil && apierrs.IsNotFound(err) {
@@ -372,9 +369,83 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return ctrl.Result{}, err
 	}
 
+	if dspa.DeletionTimestamp != nil {
+		return r.reconcileDSPADeletion(ctx, dspa, log)
+	}
+
+	supported := util.DSPAWithSupportedDSPVersion(dspa)
+	if supported && !controllerutil.ContainsFinalizer(dspa, finalizerName) {
+		controllerutil.AddFinalizer(dspa, finalizerName)
+		if err := r.Update(ctx, dspa); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	upgrade := dspa.Status.MLMDUpgrade
+	activeCutover := upgrade != nil && upgrade.Phase != dspav1.MLMDUpgradeComplete && mlmdCutoverStarted(upgrade.Attempt)
+	var resyncRBAC bool
+	if supported && !activeCutover {
+		stage, err := r.mlmdRBACStage(ctx, dspa)
+		if err != nil {
+			log.Error(err, "Cannot determine the release MLMD RBAC rollout stage")
+		} else if stage != "" {
+			resyncRBAC = true
+			grantErr := r.reconcileMLMDWriteBinding(ctx, dspa, false)
+			if stage == "seed" {
+				if err := r.publishMLMDWriteGrantSeed(ctx, dspa, grantErr == nil); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			if grantErr != nil {
+				log.Error(grantErr, "Cannot reconcile the DSPA write grant")
+				// Preserve existing peer access while the release is still
+				// staging replacement grants. Never enter drain on an error.
+				if stage == "enforce" {
+					return ctrl.Result{}, grantErr
+				}
+			}
+		}
+	}
+	// A committed cutover retains ownership of recovery when the DSPA version changes.
+	if supported || activeCutover {
+		if result, held, err := r.reconcileMLMDUpgrade(ctx, dspa); held || err != nil {
+			return result, err
+		}
+	}
+
+	params := &DSPAParams{
+		WebhookAnnotations: r.WebhookAnnotations,
+	}
+	var runtimeRotation ctrl.Result
+	var retryMLMDRetention bool
+	if supported {
+		if err := r.reconcileCompletedMLMDMigrationRetention(ctx, dspa); err != nil {
+			log.Error(err, "Could not apply retention to the completed MLMD migration Job")
+			retryMLMDRetention = true
+		}
+		rotation, rotationErr := r.reconcileMLMDRuntimeRotation(ctx, dspa)
+		if rotationErr != nil {
+			log.Error(rotationErr, "Runtime credential rotation has not been activated")
+		} else if rotation.Requeue {
+			return rotation, nil
+		}
+		runtimeRotation = rotation
+		params.MLMDRuntimeDB, err = r.mlmdRuntimeDatabase(ctx, dspa)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	params.ResolveMLflowEndpoint = r.retrieveMLflowEndpointCached
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	params.ResolvePlatformVersion = func(ctx context.Context) (string, error) {
+		return resolvePlatformVersion(ctx, reader)
+	}
+
 	dspaStatus := dspastatus.NewDSPAStatus(dspa)
 
-	defer r.updateStatus(ctx, dspa, dspaStatus, log, req)
+	defer r.updateStatus(ctx, dspa, dspaStatus, log)
 	defer func() {
 		if dspa.GetDeletionTimestamp() != nil {
 			return
@@ -387,14 +458,13 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			util.GetConditionByType(config.PersistenceAgentReady, conditions):   PersistenceAgentReadyMetric,
 			util.GetConditionByType(config.ScheduledWorkflowReady, conditions):  ScheduledWorkflowReadyMetric,
 			util.GetConditionByType(config.WorkflowControllerReady, conditions): WorkflowControllerReadyMetric,
-			util.GetConditionByType(config.MLMDProxyReady, conditions):          MLMDProxyReadyMetric,
 			util.GetConditionByType(config.ManagedPipelineValid, conditions):    ManagedPipelineValidMetric,
 			util.GetConditionByType(config.CrReady, conditions):                 CrReadyMetric,
 		}
 		r.PublishMetrics(dspa, metricsMap)
 	}()
 
-	if !util.DSPAWithSupportedDSPVersion(dspa) {
+	if !supported {
 		err1 := fmt.Errorf("unsupported DSP version %s detected. Please manually remove "+
 			"this DSP resource and re-apply with a supported version field set", dspa.Spec.DSPVersion)
 		dspaStatus.SetDatabaseNotReady(err1, config.UnsupportedVersion)
@@ -402,7 +472,6 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		r.setStatusAsUnsupported(config.APIServerReady, err1, dspaStatus.SetApiServerStatus)
 		r.setStatusAsUnsupported(config.PersistenceAgentReady, err1, dspaStatus.SetPersistenceAgentStatus)
 		r.setStatusAsUnsupported(config.ScheduledWorkflowReady, err1, dspaStatus.SetScheduledWorkflowStatus)
-		r.setStatusAsUnsupported(config.MLMDProxyReady, err1, dspaStatus.SetMLMDProxyStatus)
 		dspaStatus.SetDSPANotReady(err1, config.UnsupportedVersion)
 		log.Info(err1.Error())
 		return ctrl.Result{}, nil
@@ -417,60 +486,25 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		dspa.APIVersion, dspa.Kind = gvk.Version, gvk.Kind
 	}
 
-	// Ensure that empty values do not overwrite desired state
-	if dspa.ObjectMeta.DeletionTimestamp.IsZero() {
-		if !controllerutil.ContainsFinalizer(dspa, finalizerName) {
-			controllerutil.AddFinalizer(dspa, finalizerName)
-			if err := r.Update(ctx, dspa); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-
-		// Fetch TLS profile only for active (non-deleted) DSPAs
-		tlsProfile, tlsProfileType, tlsAdherence, err := r.fetchLiveTLSProfile(ctx)
-		if err != nil {
-			log.Error(err, "failed to fetch TLS profile")
-			condition := dspastatus.BuildFalseCondition(config.APIServerReady, "TLSProfileUnavailable", fmt.Sprintf("Failed to fetch TLS profile: %v", err))
-			dspaStatus.SetApiServerStatus(condition)
-			return ctrl.Result{}, err
-		}
-		switch tlsAdherence {
-		case configv1.TLSAdherencePolicyNoOpinion,
-			configv1.TLSAdherencePolicyLegacyAdheringComponentsOnly,
-			configv1.TLSAdherencePolicyStrictAllComponents:
-		default:
-			log.Info("unknown TLS adherence policy for DSPA operands, treating as StrictAllComponents",
-				"adherence", tlsAdherence)
-		}
-		params.TLSProfileSpec = tlsProfile
-		params.TLSProfileType = tlsProfileType
-		params.TLSAdherence = tlsAdherence
-	} else {
-		if controllerutil.ContainsFinalizer(dspa, finalizerName) {
-			params.Name = dspa.Name
-			params.Namespace = dspa.Namespace
-			params.DSPONamespace = os.Getenv("DSPO_NAMESPACE")
-			if err := r.deleteAPIServerMetricsResources(ctx, dspa); err != nil {
-				return ctrl.Result{}, err
-			}
-			if err := r.cleanUpResources(params); err != nil {
-				return ctrl.Result{}, err
-			}
-
-			if err := r.CleanUpWebhookIfUnused(ctx, dspa, params); err != nil {
-				return ctrl.Result{}, err
-			}
-
-			controllerutil.RemoveFinalizer(dspa, finalizerName)
-			if err := r.Update(ctx, dspa); err != nil {
-				return ctrl.Result{}, err
-			}
-			log.Info("DSPA resources cleaned up.")
-		}
-
-		// Stop reconciliation as the item is being deleted
-		return ctrl.Result{}, nil
+	// Fetch TLS profile only for active (non-deleted) DSPAs
+	tlsProfile, tlsProfileType, tlsAdherence, err := r.fetchLiveTLSProfile(ctx)
+	if err != nil {
+		log.Error(err, "failed to fetch TLS profile")
+		condition := dspastatus.BuildFalseCondition(config.APIServerReady, "TLSProfileUnavailable", fmt.Sprintf("Failed to fetch TLS profile: %v", err))
+		dspaStatus.SetApiServerStatus(condition)
+		return ctrl.Result{}, err
 	}
+	switch tlsAdherence {
+	case configv1.TLSAdherencePolicyNoOpinion,
+		configv1.TLSAdherencePolicyLegacyAdheringComponentsOnly,
+		configv1.TLSAdherencePolicyStrictAllComponents:
+	default:
+		log.Info("unknown TLS adherence policy for DSPA operands, treating as StrictAllComponents",
+			"adherence", tlsAdherence)
+	}
+	params.TLSProfileSpec = tlsProfile
+	params.TLSProfileType = tlsProfileType
+	params.TLSAdherence = tlsAdherence
 
 	requeueTime := config.GetDurationConfigWithDefault(config.RequeueTimeConfigName, config.DefaultRequeueTime)
 
@@ -599,15 +633,6 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			}
 		}
 
-		// MLMD should be the last to reconcile because it can cause an early exit due to the lack of the TLS secret, which may not have been created yet.
-		err = r.ReconcileMLMD(ctx, dspa, params)
-		if err != nil {
-			r.setStatusAsNotReady(config.MLMDProxyReady, err, dspaStatus.SetMLMDProxyStatus)
-			return ctrl.Result{}, err
-		} else {
-			r.setStatus(ctx, params.MlmdProxyDefaultResourceName, config.MLMDProxyReady, dspa,
-				dspaStatus.SetMLMDProxyStatus, log)
-		}
 	}
 
 	if !dspaPrereqsReady {
@@ -618,6 +643,15 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 
 	if managedPipelinesRequeue {
 		return ctrl.Result{RequeueAfter: requeueTime}, nil
+	}
+	if runtimeRotation.RequeueAfter > 0 {
+		return runtimeRotation, nil
+	}
+	if retryMLMDRetention {
+		return ctrl.Result{RequeueAfter: mlmdHeldRequeue}, nil
+	}
+	if resyncRBAC {
+		return ctrl.Result{RequeueAfter: mlmdRBACResync}, nil
 	}
 	return ctrl.Result{}, nil
 }
@@ -639,7 +673,6 @@ func (r *DSPAReconciler) preservePostValidationConditions(
 		{config.PersistenceAgentReady, dspaStatus.SetPersistenceAgentStatus},
 		{config.ScheduledWorkflowReady, dspaStatus.SetScheduledWorkflowStatus},
 		{config.WorkflowControllerReady, dspaStatus.SetWorkflowControllerStatus},
-		{config.MLMDProxyReady, dspaStatus.SetMLMDProxyStatus},
 	}
 	for _, cs := range conditionSetters {
 		prev := util.GetConditionByType(cs.condType, dspa.Status.Conditions)
@@ -750,17 +783,72 @@ func (r *DSPAReconciler) checkAvailableKubernetesDSPAs(ctx context.Context, excl
 	return false, nil
 }
 
-func (r *DSPAReconciler) updateStatus(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication,
-	dspaStatus dspastatus.DSPAStatus, log logr.Logger, req ctrl.Request) {
-	r.refreshDspa(ctx, dspa, req, log)
-
-	// TODO: this is a workaround, handle deletion more gracefully
-	if dspa.DeletionTimestamp != nil {
-		return
+func (r *DSPAReconciler) reconcileDSPADeletion(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, log logr.Logger) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(dspa, finalizerName) {
+		return ctrl.Result{}, nil
 	}
-	dspa.Status.Components = r.GetComponents(ctx, dspa)
-	dspa.Status.Conditions = dspaStatus.GetConditions()
-	err := r.Status().Update(ctx, dspa)
+	if upgrade := dspa.Status.MLMDUpgrade; upgrade != nil && upgrade.Attempt != nil {
+		if upgrade.Attempt.Postwrite != nil && upgrade.Phase != dspav1.MLMDUpgradeComplete {
+			result, _, err := r.reconcileMLMDPostwrite(ctx, dspa)
+			return result, err
+		}
+		if upgrade.Attempt.Prewrite != nil && upgrade.Phase != dspav1.MLMDUpgradeComplete {
+			result, _, err := r.reconcileMLMDPrewrite(ctx, dspa)
+			return result, err
+		}
+		if upgrade.Phase != dspav1.MLMDUpgradeComplete && mlmdCutoverStarted(upgrade.Attempt) &&
+			!mlmdIsReversibleDrain(upgrade.Attempt.Step) {
+			return ctrl.Result{}, fmt.Errorf("DSPA deletion requires recovery of the active MLMD cutover")
+		}
+		pending, err := r.stopMLMDReadChecks(ctx, dspa)
+		if err != nil || pending {
+			return ctrl.Result{RequeueAfter: mlmdPollInterval}, err
+		}
+		if mlmdIsReversibleDrain(upgrade.Attempt.Step) {
+			if err := r.removeMLMDAdmission(ctx, dspa, upgrade.Attempt); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+	if err := r.deleteManagedMLMDPreparation(ctx, dspa); err != nil {
+		return ctrl.Result{}, err
+	}
+	params := &DSPAParams{Name: dspa.Name, Namespace: dspa.Namespace, DSPONamespace: os.Getenv("DSPO_NAMESPACE")}
+	if err := r.deleteAPIServerMetricsResources(ctx, dspa); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.cleanUpResources(params); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.CleanUpWebhookIfUnused(ctx, dspa, params); err != nil {
+		return ctrl.Result{}, err
+	}
+	controllerutil.RemoveFinalizer(dspa, finalizerName)
+	if err := r.Update(ctx, dspa); err != nil {
+		return ctrl.Result{}, err
+	}
+	log.Info("DSPA resources cleaned up.")
+	return ctrl.Result{}, nil
+}
+
+func (r *DSPAReconciler) updateStatus(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication,
+	dspaStatus dspastatus.DSPAStatus, log logr.Logger) {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &dspav1.DataSciencePipelinesApplication{}
+		if err := r.liveReader().Get(ctx, client.ObjectKeyFromObject(dspa), current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != dspa.UID || current.Generation != dspa.Generation || current.DeletionTimestamp != nil {
+			return nil
+		}
+		base := current.DeepCopy()
+		current.Status.Components = r.GetComponents(ctx, current)
+		current.Status.Conditions = dspaStatus.GetConditions()
+		if seeded := apimeta.FindStatusCondition(base.Status.Conditions, mlmdWriteGrantSeeded); seeded != nil {
+			apimeta.SetStatusCondition(&current.Status.Conditions, *seeded)
+		}
+		return r.Status().Patch(ctx, current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+	})
 	if err != nil {
 		log.Error(err, errorUpdatingDspaStatusMsg)
 	}
@@ -882,13 +970,6 @@ func (r *DSPAReconciler) evaluateCondition(ctx context.Context, dspa *dspav1.Dat
 
 }
 
-func (r *DSPAReconciler) refreshDspa(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, req ctrl.Request, log logr.Logger) {
-	err := r.Get(ctx, req.NamespacedName, dspa)
-	if err != nil {
-		log.Info(err.Error())
-	}
-}
-
 func (r *DSPAReconciler) PublishMetrics(dspa *dspav1.DataSciencePipelinesApplication, metricsMap map[metav1.Condition]*prometheus.GaugeVec) {
 	log := r.Log.WithValues("namespace", dspa.Namespace).WithValues("dspa_name", dspa.Name)
 	log.Info("Publishing Ready Metrics")
@@ -911,18 +992,7 @@ func (r *DSPAReconciler) PublishMetrics(dspa *dspav1.DataSciencePipelinesApplica
 
 func (r *DSPAReconciler) GetComponents(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication) dspav1.ComponentStatus {
 	log := r.Log.WithValues("namespace", dspa.Namespace).WithValues("dspa_name", dspa.Name)
-	mlmdProxyResourceName := fmt.Sprintf("ds-pipeline-md-%s", dspa.Name)
 	apiServerResourceName := fmt.Sprintf("ds-pipeline-%s", dspa.Name)
-
-	mlmdProxyUrl, err := util.GetServiceHostname(ctx, mlmdProxyResourceName, dspa.Namespace, r.Client)
-	if err != nil {
-		log.Error(err, "Error retrieving MLMD Proxy Service endpoint")
-	}
-
-	mlmdProxyExternalUrl, err := util.GetRouteHostname(ctx, mlmdProxyResourceName, dspa.Namespace, r.Client)
-	if err != nil {
-		log.Error(err, "Error retrieving MLMD Proxy Route endpoint")
-	}
 
 	apiServerUrl, err := util.GetServiceHostname(ctx, apiServerResourceName, dspa.Namespace, r.Client)
 	if err != nil {
@@ -934,14 +1004,6 @@ func (r *DSPAReconciler) GetComponents(ctx context.Context, dspa *dspav1.DataSci
 		log.Error(err, "Error retrieving API Server Route endpoint")
 	}
 
-	mlmdProxyComponent := &dspav1.ComponentDetailStatus{}
-	if mlmdProxyUrl != "" {
-		mlmdProxyComponent.Url = mlmdProxyUrl
-	}
-	if mlmdProxyExternalUrl != "" {
-		mlmdProxyComponent.ExternalUrl = mlmdProxyExternalUrl
-	}
-
 	apiServerComponent := &dspav1.ComponentDetailStatus{}
 	if apiServerUrl != "" {
 		apiServerComponent.Url = apiServerUrl
@@ -950,9 +1012,10 @@ func (r *DSPAReconciler) GetComponents(ctx context.Context, dspa *dspav1.DataSci
 		apiServerComponent.ExternalUrl = apiServerExternalUrl
 	}
 
-	status := dspav1.ComponentStatus{}
-	if mlmdProxyComponent.Url != "" && mlmdProxyComponent.ExternalUrl != "" {
-		status.MLMDProxy = *mlmdProxyComponent
+	status := dspav1.ComponentStatus{
+		// Always publish mlmdProxy (empty object). Dashboard clients dereference
+		// status.components.mlmdProxy.url and crash when the key is missing.
+		MLMDProxy: dspav1.ComponentDetailStatus{},
 	}
 	if apiServerComponent.Url != "" && apiServerComponent.ExternalUrl != "" {
 		status.APIServer = *apiServerComponent
@@ -962,6 +1025,7 @@ func (r *DSPAReconciler) GetComponents(ctx context.Context, dspa *dspav1.DataSci
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *DSPAReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.mlmdRESTConfig = mgr.GetConfig()
 	if r.ManifestFetcher == nil {
 		r.ManifestFetcher = NewOCIManifestFetcher(r.Log, r.AllowedRegistries)
 	}
@@ -977,6 +1041,18 @@ func (r *DSPAReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&rbacv1.Role{}).
 		Owns(&rbacv1.RoleBinding{}).
 		Owns(&routev1.Route{}).
+		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []reconcile.Request {
+			if object.GetNamespace() != os.Getenv("DSPO_NAMESPACE") || object.GetLabels()[config.MLMDCheckLabel] == "" {
+				return nil
+			}
+			annotations := object.GetAnnotations()
+			if annotations[mlmdDSPAName] == "" || annotations[mlmdDSPANamespace] == "" {
+				return nil
+			}
+			return []reconcile.Request{{NamespacedName: types.NamespacedName{
+				Name: annotations[mlmdDSPAName], Namespace: annotations[mlmdDSPANamespace],
+			}}}
+		})).
 		// Watch for global ca bundle, if one is added to this namespace
 		// we need to reconcile on all the dspa's in this namespace
 		// so they may mount this cert in the appropriate containers
@@ -1073,6 +1149,13 @@ func (r *DSPAReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				secret := o.(*corev1.Secret)
 				log := r.Log.WithValues("namespace", secret.Namespace)
 
+				if secret.Namespace == os.Getenv("DSPO_NAMESPACE") && strings.HasPrefix(secret.Name, mlmdRuntimeRequestPrefix) {
+					name, namespace := secret.Annotations[mlmdDSPAName], secret.Annotations[mlmdDSPANamespace]
+					if name != "" && namespace != "" {
+						return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: name, Namespace: namespace}}}
+					}
+					return nil
+				}
 				if secret.Annotations["openshift.io/owning-component"] != "service-ca" {
 					return nil
 				}

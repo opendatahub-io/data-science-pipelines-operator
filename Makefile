@@ -220,6 +220,16 @@ podman-build: ## Build container image with the manager.
 podman-push: ## Push container image with the manager.
 	podman push ${IMG}
 
+.PHONY: podman-build-mlmd-maintenance
+podman-build-mlmd-maintenance: ## Build the MLMD maintenance image from a digest-pinned MySQL client image.
+	@test -n "$(MLMD_MAINTENANCE_IMG)" || { echo 'Set MLMD_MAINTENANCE_IMG'; exit 1; }
+	@printf '%s\n' "$(MLMD_MYSQL_CLIENT_IMAGE)" | grep -Eq '^.+@sha256:[a-f0-9]{64}$$' || { echo 'Pin MLMD_MYSQL_CLIENT_IMAGE by digest'; exit 1; }
+	mkdir -p "$(LOCALBIN)/mlmd-maintenance-image"
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(TARGETARCH) GOFIPS140=v1.0.0 go build -o "$(LOCALBIN)/mlmd-maintenance-image/mlmd-maintenance" ./cmd/mlmd-maintenance
+	podman build --platform linux/$(TARGETARCH) --file Dockerfile.mlmd-maintenance \
+		--build-arg "MYSQL_CLIENT_IMAGE=$(MLMD_MYSQL_CLIENT_IMAGE)" \
+		-t "$(MLMD_MAINTENANCE_IMG)" "$(LOCALBIN)/mlmd-maintenance-image"
+
 ##@ Deployment
 
 ifndef ignore-not-found

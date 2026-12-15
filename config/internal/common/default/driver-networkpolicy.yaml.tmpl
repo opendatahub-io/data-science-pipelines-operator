@@ -42,14 +42,6 @@ spec:
             matchLabels:
               app: {{ .APIServerDefaultResourceName }}
               component: data-science-pipelines
-    - ports:
-        - protocol: TCP
-          port: {{ .MLMD.GRPC.Port }}
-      to:
-        - podSelector:
-            matchLabels:
-              app: ds-pipeline-metadata-grpc-{{ .Name }}
-              component: data-science-pipelines
     {{ if and .MLflowEgressPort .ApplicationsNamespace }}
     # Direct MLflow tracking. Same peer as the API server MLflow rule.
     - ports:

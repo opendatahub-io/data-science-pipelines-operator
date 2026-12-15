@@ -73,7 +73,16 @@ fi
 dsp_dir="${GIT_WORKSPACE}/_dsp_source"
 rm -rf "$dsp_dir"
 
-clone_with_fallback "data-science-pipelines" "$dsp_dir" "$upstream_owner" "$dsp_default_branch"
+if [[ "${PR_HEAD_BRANCH:-}" == "mlmd-removal-migration" ]]; then
+  # Use the Open Data Hub integration revision from rebase-mlmd-removal-changes.
+  dsp_revision="0793ba5a25963006b3d4c14578284854f34f2690"
+  echo "Checking out DSP migration revision ${dsp_revision}..."
+  git init --quiet "$dsp_dir"
+  git -C "$dsp_dir" fetch --depth 1 https://github.com/alyssacgoins/data-science-pipelines.git "$dsp_revision"
+  git -C "$dsp_dir" checkout --quiet --detach FETCH_HEAD
+else
+  clone_with_fallback "data-science-pipelines" "$dsp_dir" "$upstream_owner" "$dsp_default_branch"
+fi
 
 registry="${REGISTRY_ADDRESS}"
 bake_file="${GIT_WORKSPACE}/.github/resources/docker-bake.hcl"

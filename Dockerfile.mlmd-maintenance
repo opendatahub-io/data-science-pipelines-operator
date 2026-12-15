@@ -1,0 +1,6 @@
+ARG MYSQL_CLIENT_IMAGE
+FROM ${MYSQL_CLIENT_IMAGE}
+
+COPY --chown=65532:65532 mlmd-maintenance /bin/mlmd-maintenance
+USER 65532:65532
+ENTRYPOINT ["/bin/mlmd-maintenance"]

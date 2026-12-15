@@ -8,6 +8,9 @@ metadata:
     component: data-science-pipelines
     dspa: {{.Name}}
 spec:
+  {{ if .ScheduledWorkflowReplicas }}
+  replicas: {{.ScheduledWorkflowReplicas}}
+  {{ end }}
   selector:
     matchLabels:
       app: {{.ScheduledWorkflowDefaultResourceName}}

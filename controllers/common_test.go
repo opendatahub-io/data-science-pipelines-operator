@@ -93,18 +93,12 @@ func TestDeployCommonPolicies(t *testing.T) {
 	assertDirectAPICallers(t, np, 8888, apiServerHTTPPeers(testDSPAName))
 	assertDirectAPICallers(t, np, 8887, apiServerGRPCPeers(testDSPAName))
 	assertDefaultAPIServerEgress(t, np, testDSPAName)
-	require.Len(t, np.Spec.Egress, 5)
+	require.Len(t, np.Spec.Egress, 4)
 
 	np = &networkingv1.NetworkPolicy{}
 	created, err = reconciler.IsResourceCreated(ctx, np, expectedEnvoyNetworkPolicyName, testNamespace)
-	assert.True(t, created)
+	assert.False(t, created)
 	assert.Nil(t, err)
-	// MLMD is omitted and defaults to deploying the Envoy route.
-	assertPolicySelects(t, np, pipelineComponentLabels("ds-pipeline-metadata-envoy-"+testDSPAName))
-	assertPortPresent(t, np, 8443)
-	assertIngressFrom(t, np, 9090, envoyListenerPeers(testDSPAName))
-	assertPortAbsent(t, np, 9901)
-	assertEnvoyEgress(t, np, testDSPAName, true)
 
 	driverPolicy := requireNetworkPolicy(t, ctx, reconciler, "ds-pipeline-drivers-"+testDSPAName)
 	assertNoIngress(t, driverPolicy)
@@ -115,10 +109,6 @@ func TestDeployCommonPolicies(t *testing.T) {
 func TestCommonPoliciesFollowProxyFlags(t *testing.T) {
 	dspa := newIngressTestDSPA(dspav1.DSPASpec{
 		APIServer: &dspav1.APIServer{EnableRoute: true},
-		MLMD: &dspav1.MLMD{
-			Deploy: true,
-			Envoy:  &dspav1.Envoy{DeployRoute: false},
-		},
 	})
 
 	ctx, params, reconciler := CreateNewTestObjects()
@@ -132,13 +122,8 @@ func TestCommonPoliciesFollowProxyFlags(t *testing.T) {
 	assertDirectAPICallers(t, apiPolicy, 8888, apiServerHTTPPeers(ingressTestDSPAName))
 	assertDirectAPICallers(t, apiPolicy, 8887, apiServerGRPCPeers(ingressTestDSPAName))
 	assertDefaultAPIServerEgress(t, apiPolicy, ingressTestDSPAName)
-	require.Len(t, apiPolicy.Spec.Egress, 5)
-	envoyPolicy := requireNetworkPolicy(t, ctx, reconciler, "ds-pipelines-envoy-"+ingressTestDSPAName)
-	assertPolicySelects(t, envoyPolicy, pipelineComponentLabels("ds-pipeline-metadata-envoy-"+ingressTestDSPAName))
-	assertPortAbsent(t, envoyPolicy, 8443)
-	assertIngressFrom(t, envoyPolicy, 9090, envoyListenerPeers(ingressTestDSPAName))
-	assertPortAbsent(t, envoyPolicy, 9901)
-	assertEnvoyEgress(t, envoyPolicy, ingressTestDSPAName, false)
+	require.Len(t, apiPolicy.Spec.Egress, 4)
+	assertNetworkPolicyAbsent(t, ctx, reconciler, "ds-pipelines-envoy-"+ingressTestDSPAName)
 }
 
 func TestCommonPoliciesKeepMetricsPortWithoutRoute(t *testing.T) {
@@ -155,7 +140,7 @@ func TestCommonPoliciesKeepMetricsPortWithoutRoute(t *testing.T) {
 	assertPortAbsent(t, apiPolicy, 8443)
 	assertIngressFrom(t, apiPolicy, 8445, monitoringNamespacePeers())
 	assertDefaultAPIServerEgress(t, apiPolicy, ingressTestDSPAName)
-	require.Len(t, apiPolicy.Spec.Egress, 5)
+	require.Len(t, apiPolicy.Spec.Egress, 4)
 }
 
 func TestAPIServerAdditionalEgressKeepsDefaults(t *testing.T) {
@@ -177,7 +162,7 @@ func TestAPIServerAdditionalEgressKeepsDefaults(t *testing.T) {
 	apiPolicy := requireNetworkPolicy(t, ctx, reconciler, "ds-pipelines-"+ingressTestDSPAName)
 	assertDefaultAPIServerEgress(t, apiPolicy, ingressTestDSPAName)
 	assertEgressPortOnly(t, apiPolicy, corev1.ProtocolTCP, 10)
-	require.Len(t, apiPolicy.Spec.Egress, 6)
+	require.Len(t, apiPolicy.Spec.Egress, 5)
 
 	driverPolicy := requireNetworkPolicy(t, ctx, reconciler, "ds-pipeline-drivers-"+ingressTestDSPAName)
 	assertDefaultDriverEgress(t, driverPolicy, ingressTestDSPAName)
@@ -199,7 +184,7 @@ func TestAPIServerAdditionalEgressKeepsDefaults(t *testing.T) {
 	apiPolicy = requireNetworkPolicy(t, ctx, reconciler, "ds-pipelines-"+ingressTestDSPAName)
 	assertDefaultAPIServerEgress(t, apiPolicy, ingressTestDSPAName)
 	assertEgressPortOnly(t, apiPolicy, corev1.ProtocolTCP, 3128)
-	require.Len(t, apiPolicy.Spec.Egress, 6)
+	require.Len(t, apiPolicy.Spec.Egress, 5)
 
 	driverPolicy = requireNetworkPolicy(t, ctx, reconciler, "ds-pipeline-drivers-"+ingressTestDSPAName)
 	assertDefaultDriverEgress(t, driverPolicy, ingressTestDSPAName)
@@ -293,24 +278,16 @@ func TestAPIServerEgressUsesInsecureStorageDefaultPort(t *testing.T) {
 func TestExternalDatabaseEgressUsesPortOnly(t *testing.T) {
 	dspa := newIngressTestDSPA(dspav1.DSPASpec{
 		APIServer: &dspav1.APIServer{},
-		MLMD:      &dspav1.MLMD{Deploy: true},
 	})
 	ctx, params, reconciler := CreateNewTestObjects()
 	require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
 	params.BuiltInDatabase = false
 	params.DBConnection.Port = "3307"
 	require.NoError(t, reconciler.ReconcileCommon(dspa, params))
-	require.NoError(t, reconciler.ReconcileMLMD(ctx, dspa, params))
 
 	apiPolicy := requireNetworkPolicy(t, ctx, reconciler, "ds-pipelines-"+ingressTestDSPAName)
 	assertEgressPortOnly(t, apiPolicy, corev1.ProtocolTCP, 3307)
 	assertNoPortOnlyEgress(t, apiPolicy, corev1.ProtocolTCP, 3306)
-
-	mlmdPolicy := requireNetworkPolicy(t, ctx, reconciler, "ds-pipeline-metadata-grpc-"+ingressTestDSPAName)
-	assertDNSEgress(t, mlmdPolicy)
-	assertEgressPortOnly(t, mlmdPolicy, corev1.ProtocolTCP, 3307)
-	assertNoPortOnlyEgress(t, mlmdPolicy, corev1.ProtocolTCP, 3306)
-	require.Len(t, mlmdPolicy.Spec.Egress, 2)
 }
 
 func TestMLflowEgressScopedToApplicationsNamespace(t *testing.T) {
@@ -329,8 +306,8 @@ func TestMLflowEgressScopedToApplicationsNamespace(t *testing.T) {
 				assertEgressToNamespacedPod(t, policy, 8443, applicationsNamespace, "mlflow")
 				assertNoPortOnlyEgress(t, policy, corev1.ProtocolTCP, 8443)
 			}
-			require.Len(t, apiPolicy.Spec.Egress, 6)
-			require.Len(t, driverPolicy.Spec.Egress, 5)
+			require.Len(t, apiPolicy.Spec.Egress, 5)
+			require.Len(t, driverPolicy.Spec.Egress, 4)
 		})
 	}
 }
@@ -658,7 +635,6 @@ func assertDefaultAPIServerEgress(t *testing.T, policy *networkingv1.NetworkPoli
 	assertNoPortOnlyEgress(t, policy, corev1.ProtocolTCP, 3306)
 	assertEgressPortOnly(t, policy, corev1.ProtocolTCP, 9000)
 	assertEgressPortOnly(t, policy, corev1.ProtocolTCP, 8333)
-	assertEgressToPod(t, policy, 8080, pipelineComponentLabels("ds-pipeline-metadata-grpc-"+name))
 }
 
 func assertDefaultDriverEgress(t *testing.T, policy *networkingv1.NetworkPolicy, name string) {
@@ -668,9 +644,8 @@ func assertDefaultDriverEgress(t *testing.T, policy *networkingv1.NetworkPolicy,
 	apiServerLabels := pipelineComponentLabels("ds-pipeline-" + name)
 	assertEgressToPod(t, policy, 8888, apiServerLabels)
 	assertEgressToPod(t, policy, 8887, apiServerLabels)
-	assertEgressToPod(t, policy, 8080, pipelineComponentLabels("ds-pipeline-metadata-grpc-"+name))
 	assertEgressPortAbsent(t, policy, corev1.ProtocolTCP, 3306)
-	require.Len(t, policy.Spec.Egress, 4)
+	require.Len(t, policy.Spec.Egress, 3)
 }
 
 func assertEnvoyEgress(t *testing.T, policy *networkingv1.NetworkPolicy, name string, allowKubernetesAPI bool) {
