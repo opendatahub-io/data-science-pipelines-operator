@@ -21,7 +21,10 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -53,9 +56,17 @@ func TestSetupExternalDatabaseParams(t *testing.T) {
 		extra  string
 		want   DBConnection
 	}{
-		{name: "legacy MySQL", port: "3306", want: DBConnection{Engine: dspav1.DatabaseEngineMySQL, Port: "3306", ExtraParams: `{"tls":"true"}`}},
-		{name: "PostgreSQL defaults", engine: dspav1.DatabaseEnginePostgreSQL, want: DBConnection{Engine: dspav1.DatabaseEnginePostgreSQL, Port: "5432", Schema: "public", ExtraParams: `{"sslmode":"verify-full"}`}},
-		{name: "PostgreSQL custom settings", engine: dspav1.DatabaseEnginePostgreSQL, port: "15432", schema: "tenant", extra: `{"application_name":"dspo","connect_timeout":"4"}`, want: DBConnection{Engine: dspav1.DatabaseEnginePostgreSQL, Port: "15432", Schema: "tenant", ExtraParams: `{"application_name":"dspo","connect_timeout":"4","sslmode":"verify-full"}`}},
+		{name: "legacy MySQL", port: "3307", want: DBConnection{Engine: dspav1.DatabaseEngineMySQL, Port: "3307", ExtraParams: `{"tls":"true"}`}},
+		{name: "MySQL default port", want: DBConnection{Engine: dspav1.DatabaseEngineMySQL, Port: "3306", ExtraParams: `{"tls":"true"}`}},
+		{name: "PostgreSQL defaults", engine: dspav1.DatabaseEnginePostgreSQL, want: DBConnection{
+			Engine: dspav1.DatabaseEnginePostgreSQL, Port: "5432", Schema: "public",
+			PostgreSQLOptions: map[string]string{"sslmode": "verify-full"},
+		}},
+		{name: "PostgreSQL custom settings", engine: dspav1.DatabaseEnginePostgreSQL, port: "15432", schema: "tenant",
+			extra: `{"application_name":"dspo","connect_timeout":"4"}`, want: DBConnection{
+				Engine: dspav1.DatabaseEnginePostgreSQL, Port: "15432", Schema: "tenant",
+				PostgreSQLOptions: map[string]string{"application_name": "dspo", "connect_timeout": "4", "sslmode": "verify-full"},
+			}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			db := &dspav1.Database{ExternalDB: &dspav1.ExternalDB{
@@ -72,7 +83,8 @@ func TestSetupExternalDatabaseParams(t *testing.T) {
 			assert.Equal(t, tt.want.Engine, params.DBConnection.Engine)
 			assert.Equal(t, tt.want.Port, params.DBConnection.Port)
 			assert.Equal(t, tt.want.Schema, params.DBConnection.Schema)
-			assert.JSONEq(t, tt.want.ExtraParams, params.DBConnection.ExtraParams)
+			assert.Equal(t, tt.want.ExtraParams, params.DBConnection.ExtraParams)
+			assert.Equal(t, tt.want.PostgreSQLOptions, params.DBConnection.PostgreSQLOptions)
 			assert.Equal(t, "db-password", params.DBConnection.DecodedPassword)
 		})
 	}
@@ -153,10 +165,12 @@ func TestPostgreSQLConnectionError(t *testing.T) {
 		{&pgconn.PgError{Code: "28P01", Message: "sensitive details"}, "authentication failed"},
 		{&pgconn.PgError{Code: "3D000"}, `database "pipelines" does not exist`},
 		{&pgconn.PgError{Code: "42501"}, `role cannot connect to database "pipelines"`},
+		{&pgconn.PgError{Code: "53300", Message: "sensitive details"}, `could not connect to PostgreSQL database "pipelines" (SQLSTATE 53300)`},
 		{&tls.CertificateVerificationError{}, "TLS negotiation or certificate verification failed"},
 		{fmt.Errorf("failed to write startup message: remote error: tls: protocol version not supported"), "TLS protocol version mismatch. The endpoint must support TLS 1.2 or newer."},
 		{fmt.Errorf("failed to write startup message: tls: server selected unsupported protocol version 301"), "TLS protocol version mismatch. The endpoint must support TLS 1.2 or newer."},
 		{context.DeadlineExceeded, "timed out"},
+		{errors.New("sensitive details"), `could not connect to PostgreSQL database "pipelines"`},
 	} {
 		t.Run(tt.want, func(t *testing.T) {
 			err := postgreSQLConnectionError(fmt.Errorf("connecting: %w", tt.cause), "pipelines")
@@ -166,17 +180,41 @@ func TestPostgreSQLConnectionError(t *testing.T) {
 	}
 }
 
+func TestPostgreSQLConnectionTransportError(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{"DNS failure", &net.DNSError{Err: "no such host", Name: "database.example.com"}, "lookup database.example.com: no such host"},
+		{"connection refused", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, "dial tcp: connection refused"},
+		{"connection reset", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, "read tcp: connection reset by peer"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := postgreSQLConnectionError(fmt.Errorf("sensitive details: %w", tt.cause), "pipelines")
+			require.EqualError(t, err, `could not connect to PostgreSQL database "pipelines": `+tt.want)
+			assert.ErrorIs(t, err, tt.cause)
+		})
+	}
+}
+
 func TestPostgreSQLSchemaCheckResult(t *testing.T) {
 	db := DBConnection{DBName: "pipelines", Schema: "tenant"}
+	readErr := &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}
 	for _, tt := range []struct {
 		name      string
 		canUse    bool
 		canCreate bool
 		queryErr  error
 		want      string
+		wantCause error
 	}{
 		{name: "missing schema", queryErr: fmt.Errorf("query: %w", pgx.ErrNoRows), want: `PostgreSQL schema "tenant" does not exist in database "pipelines"`},
-		{name: "query failed", queryErr: &pgconn.PgError{Code: "42601", Message: "sensitive details"}, want: `could not check PostgreSQL schema "tenant" in database "pipelines"`},
+		{name: "server error", queryErr: fmt.Errorf("query: %w", &pgconn.PgError{Code: "42601", Message: "sensitive details"}), want: `could not check PostgreSQL schema "tenant" in database "pipelines" (SQLSTATE 42601)`},
+		{name: "timeout", queryErr: fmt.Errorf("query: %w", context.DeadlineExceeded), want: `could not check PostgreSQL schema "tenant" in database "pipelines": context deadline exceeded`, wantCause: context.DeadlineExceeded},
+		{name: "unexpected EOF", queryErr: io.ErrUnexpectedEOF, want: `could not check PostgreSQL schema "tenant" in database "pipelines": unexpected EOF`, wantCause: io.ErrUnexpectedEOF},
+		{name: "network error", queryErr: fmt.Errorf("query: %w", readErr), want: `could not check PostgreSQL schema "tenant" in database "pipelines": read tcp: connection reset by peer`, wantCause: readErr},
+		{name: "unknown error", queryErr: errors.New("sensitive details"), want: `could not check PostgreSQL schema "tenant" in database "pipelines"`},
 		{name: "missing USAGE", canCreate: true, want: `PostgreSQL role requires USAGE on schema "tenant" in database "pipelines"`},
 		{name: "missing CREATE", canUse: true, want: `PostgreSQL role requires CREATE on schema "tenant" in database "pipelines"`},
 		{name: "allowed", canUse: true, canCreate: true},
@@ -188,6 +226,11 @@ func TestPostgreSQLSchemaCheckResult(t *testing.T) {
 				return
 			}
 			require.EqualError(t, err, tt.want)
+			if tt.wantCause != nil {
+				assert.ErrorIs(t, err, tt.wantCause)
+			} else if tt.queryErr != nil {
+				assert.NotErrorIs(t, err, tt.queryErr)
+			}
 		})
 	}
 }

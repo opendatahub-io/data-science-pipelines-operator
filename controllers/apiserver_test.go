@@ -226,12 +226,17 @@ func TestRenderExternalPostgreSQLAPIServer(t *testing.T) {
 			}
 
 			require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
+			wantOptions := map[string]string{"sslmode": "verify-full", "sslrootcert": wantSSLRootCert, "search_path": wantSearchPath}
+			assert.Equal(t, wantOptions, params.DBConnection.PostgreSQLOptions)
+			postgresConfig := params.APIServerPostgreSQLConfigJSON
+			require.NotEmpty(t, postgresConfig)
 			require.NoError(t, reconciler.ReconcileDatabase(ctx, dspa, params))
 			managedDBExists, err := reconciler.IsResourceCreated(ctx, &appsv1.Deployment{}, config.MariaDBHostPrefix+"-"+dspa.Name, dspa.Namespace)
 			require.NoError(t, err)
 			assert.False(t, managedDBExists)
 			require.NoError(t, reconciler.ReconcileCommon(dspa, params))
 			require.NoError(t, reconciler.ReconcileAPIServer(ctx, dspa, params))
+			assert.Equal(t, postgresConfig, params.APIServerPostgreSQLConfigJSON)
 
 			serverConfig := &corev1.ConfigMap{}
 			require.NoError(t, reconciler.Get(ctx, types.NamespacedName{Namespace: dspa.Namespace, Name: config.CustomServerConfigMapNamePrefix + dspa.Name}, serverConfig))
@@ -257,7 +262,7 @@ func TestRenderExternalPostgreSQLAPIServer(t *testing.T) {
 			assert.Equal(t, "pipelines", pg.User)
 			assert.Equal(t, "pipeline-data", pg.DBName)
 			assert.True(t, pg.SkipDatabaseCreation)
-			assert.Equal(t, map[string]string{"sslmode": "verify-full", "sslrootcert": wantSSLRootCert, "search_path": wantSearchPath}, pg.ExtraParams)
+			assert.Equal(t, wantOptions, pg.ExtraParams)
 
 			deployment := &appsv1.Deployment{}
 			require.NoError(t, reconciler.Get(ctx, types.NamespacedName{Namespace: dspa.Namespace, Name: params.APIServerDefaultResourceName}, deployment))

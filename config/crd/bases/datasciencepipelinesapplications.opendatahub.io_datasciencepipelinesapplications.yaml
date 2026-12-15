@@ -632,8 +632,8 @@ spec:
                       pipelineDBName:
                         type: string
                       port:
-                        description: Database port. Defaults to 5432 for PostgreSQL
-                          when omitted.
+                        description: Database port. When empty or omitted, defaults
+                          to 3306 for MySQL or 5432 for PostgreSQL.
                         type: string
                       schema:
                         description: |-
@@ -651,8 +651,6 @@ spec:
                     - username
                     type: object
                     x-kubernetes-validations:
-                    - message: port is required for external MySQL
-                      rule: (has(self.engine) && self.engine == 'postgresql') || has(self.port)
                     - message: schema requires the postgresql engine
                       rule: '!has(self.schema) || (has(self.engine) && self.engine
                         == ''postgresql'')'

@@ -20,6 +20,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -154,6 +155,7 @@ func TestExtractParams_CABundle(t *testing.T) {
 			PiplinesCABundleMountPath:   "/dsp-custom-certs/dsp-ca.crt",
 			APICustomPemCerts:           [][]byte{[]byte("odh-bundle-contents-2")},
 			CustomCABundle:              &dspav1.CABundle{ConfigMapKey: "dsp-ca.crt", ConfigMapName: "dsp-trusted-ca-testdspa"},
+			SSLCertFileEnv:              filepath.Join(t.TempDir(), "missing-system-ca.crt"),
 			ConfigMapPreReq: []*v1.ConfigMap{
 				{
 					ObjectMeta: metav1.ObjectMeta{Name: "odh-trusted-ca-bundle", Namespace: "testnamespace"},
@@ -182,7 +184,7 @@ func TestExtractParams_CABundle(t *testing.T) {
 			CustomCABundleRootMountPath: "/dsp-custom-certs",
 			CustomSSLCertDir:            strPtr("/dsp-custom-certs:/etc/ssl/certs:/etc/pki/tls/certs"),
 			PiplinesCABundleMountPath:   "/dsp-custom-certs/dsp-ca.crt",
-			APICustomPemCerts:           [][]byte{[]byte("odh-bundle-contents"), []byte("bundle-contents")},
+			APICustomPemCerts:           [][]byte{[]byte("bundle-contents"), []byte("odh-bundle-contents")},
 			CustomCABundle:              &dspav1.CABundle{ConfigMapKey: "dsp-ca.crt", ConfigMapName: "dsp-trusted-ca-testdspa"},
 			ConfigMapPreReq: []*v1.ConfigMap{
 				{
@@ -201,7 +203,7 @@ func TestExtractParams_CABundle(t *testing.T) {
 			CustomCABundleRootMountPath: "/dsp-custom-certs",
 			CustomSSLCertDir:            strPtr("/dsp-custom-certs:/etc/ssl/certs:/etc/pki/tls/certs"),
 			PiplinesCABundleMountPath:   "/dsp-custom-certs/dsp-ca.crt",
-			APICustomPemCerts:           [][]byte{[]byte("odh-bundle-contents"), []byte("bundle-contents"), []byte("dummycontent")},
+			APICustomPemCerts:           [][]byte{[]byte("bundle-contents"), []byte("dummycontent"), []byte("odh-bundle-contents")},
 			CustomCABundle:              &dspav1.CABundle{ConfigMapKey: "dsp-ca.crt", ConfigMapName: "dsp-trusted-ca-testdspa"},
 			ConfigMapPreReq: []*v1.ConfigMap{
 				{
@@ -237,7 +239,7 @@ func TestExtractParams_CABundle(t *testing.T) {
 			CustomCABundleRootMountPath: "/dsp-custom-certs",
 			CustomSSLCertDir:            strPtr("/dsp-custom-certs:/etc/ssl/certs:/etc/pki/tls/certs"),
 			PiplinesCABundleMountPath:   "/dsp-custom-certs/dsp-ca.crt",
-			APICustomPemCerts:           [][]byte{[]byte("service-ca-contents"), []byte("dummycontent")},
+			APICustomPemCerts:           [][]byte{[]byte("dummycontent"), []byte("service-ca-contents")},
 			CustomCABundle:              &dspav1.CABundle{ConfigMapKey: "dsp-ca.crt", ConfigMapName: "dsp-trusted-ca-testdspa"},
 			ConfigMapPreReq: []*v1.ConfigMap{
 				{

@@ -442,7 +442,6 @@ const (
 	DatabaseEnginePostgreSQL DatabaseEngine = "postgresql"
 )
 
-// +kubebuilder:validation:XValidation:rule="(has(self.engine) && self.engine == 'postgresql') || has(self.port)",message="port is required for external MySQL"
 // +kubebuilder:validation:XValidation:rule="!has(self.schema) || (has(self.engine) && self.engine == 'postgresql')",message="schema requires the postgresql engine"
 type ExternalDB struct {
 	// Database engine. Defaults to mysql when omitted.
@@ -455,9 +454,9 @@ type ExternalDB struct {
 	Schema string `json:"schema,omitempty"`
 	// +kubebuilder:validation:Required
 	Host string `json:"host"`
-	// Database port. Defaults to 5432 for PostgreSQL when omitted.
+	// Database port. When empty or omitted, defaults to 3306 for MySQL or 5432 for PostgreSQL.
 	// +kubebuilder:validation:Optional
-	Port           string          `json:"port"`
+	Port           string          `json:"port,omitempty"`
 	Username       string          `json:"username"`
 	DBName         string          `json:"pipelineDBName"`
 	PasswordSecret *SecretKeyValue `json:"passwordSecret"`

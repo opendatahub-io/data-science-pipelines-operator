@@ -35,6 +35,9 @@ import (
 	"github.com/opendatahub-io/data-science-pipelines-operator/controllers/config"
 	"github.com/opendatahub-io/data-science-pipelines-operator/controllers/util"
 	"golang.org/x/net/http/httpproxy"
+	appsv1 "k8s.io/api/apps/v1"
+	apierrs "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const storageSecret = "minio/generated-secret/secret.yaml.tmpl"
@@ -297,6 +300,17 @@ func (r *DSPAReconciler) ReconcileStorage(ctx context.Context, dsp *dspav1.DataS
 	if externalStorageSpecified {
 		log.Info("Using externalStorage, bypassing object storage deployment.")
 	} else if deployMinio {
+		if params.postgreSQLWorkloadsGated {
+			reader := r.APIReader
+			if reader == nil {
+				reader = r.Client
+			}
+			key := client.ObjectKey{Namespace: dsp.Namespace, Name: params.APIServerDefaultResourceName}
+			// A retained MySQL API server still uses its original MinIO settings.
+			if err := reader.Get(ctx, key, &appsv1.Deployment{}); !apierrs.IsNotFound(err) {
+				return err
+			}
+		}
 		log.Info("No S3 storage credential reference provided, so using managed secret")
 		if !storageCredentialsProvided {
 			err := r.Apply(dsp, params, storageSecret)
