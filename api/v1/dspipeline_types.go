@@ -687,6 +687,8 @@ func (c *CredentialsMode) IsFromEnv() bool {
 }
 
 type DSPAStatus struct {
+	// APIServerCABundleSource records the CA source settings last applied to the API server.
+	APIServerCABundleSource string `json:"apiServerCABundleSource,omitempty"`
 	// +kubebuilder:validation:Optional
 	Components ComponentStatus    `json:"components,omitempty"`
 	Conditions []metav1.Condition `json:"conditions,omitempty"`

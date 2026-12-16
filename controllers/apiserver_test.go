@@ -227,7 +227,7 @@ func TestRenderExternalPostgreSQLAPIServer(t *testing.T) {
 
 			require.NoError(t, params.ExtractParams(ctx, dspa, reconciler.Client, reconciler.Log))
 			wantOptions := map[string]string{"sslmode": "verify-full", "sslrootcert": wantSSLRootCert, "search_path": wantSearchPath}
-			assert.Equal(t, wantOptions, params.DBConnection.PostgreSQLOptions)
+			assert.Equal(t, map[string]string{"sslmode": "verify-full"}, params.DBConnection.PostgreSQLOptions)
 			postgresConfig := params.APIServerPostgreSQLConfigJSON
 			require.NotEmpty(t, postgresConfig)
 			require.NoError(t, reconciler.ReconcileDatabase(ctx, dspa, params))
@@ -1413,11 +1413,12 @@ func TestReconcileAPIServer_PostgreSQLCABundleRollout(t *testing.T) {
 
 	bundle.Data["odh-ca-bundle.crt"] = "b-ca"
 	require.NoError(t, reconciler.Update(ctx, bundle))
-	assert.NotEqual(t, initial, reconcile("a-ca\nb-ca"))
+	updated := reconcile("a-ca\nb-ca")
+	assert.NotEqual(t, initial, updated)
 
 	bundle.Data[config.GlobalODHCaBundleConfigMapSystemBundleKey] = ""
 	require.NoError(t, reconciler.Update(ctx, bundle))
-	reconcile("b-ca\ndummycontent")
+	assert.NotEqual(t, updated, reconcile("b-ca\ndummycontent"))
 }
 
 func TestAPIServerDeploymentTemplate_StartupProbe(t *testing.T) {

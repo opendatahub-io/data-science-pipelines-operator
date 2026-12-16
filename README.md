@@ -284,7 +284,9 @@ To understand how these components interact with each other please refer to the 
 
 The database role needs `CONNECT` on the database and `USAGE` and `CREATE` on the schema. If you omit `spec.database.externalDB.schema`, DSPO uses `public`. Fresh PostgreSQL 15+ databases grant the database owner access to create objects in `public`. For a separate pipeline role, either grant it `USAGE` and `CREATE` on `public` in the pipeline database, or pre-create a schema owned by that role and set `spec.database.externalDB.schema` to its name.
 
-Kubernetes accepts an edit from `spec.database.externalDB.engine: mysql` to `postgresql`. When the prerequisite checks pass, the operator reports `APIServerReady=False` while PostgreSQL workloads are gated on the DSP rebase and MLMD removal. The existing API server Deployment stays in place, and healthy pods can continue serving against MySQL. The edit does not migrate data.
+Kubernetes accepts a change from `spec.database.externalDB.engine: mysql` to `postgresql`. Even if the prerequisite checks pass, this version of the operator reports `APIServerReady=False` and skips deploying workloads that use PostgreSQL. Healthy pods in the existing API server Deployment can continue serving requests using MySQL. Changing the setting does not migrate data.
+
+After upgrading the operator, if your existing MySQL API server uses a mounted CA bundle, wait for `status.apiServerCABundleSource` to appear on the DSPA before switching to PostgreSQL. The operator needs that record to refresh the CA bundle for the existing MySQL API server while PostgreSQL workloads are disabled.
 
 ### MariaDB
 

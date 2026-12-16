@@ -46,6 +46,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -60,6 +61,7 @@ const (
 	k8sWebhookName                = "ds-pipelines-webhook"
 	mlflowCRName                  = "mlflow"
 	DefaultMLflowEndpointCacheTTL = 45 * time.Second
+	postgreSQLWorkloadsGatedMsg   = "PostgreSQL pipeline workloads require the DSP rebase and MLMD removal"
 )
 
 // DSPAReconciler reconciles a DSPAParams object
@@ -374,7 +376,9 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 
 	dspaStatus := dspastatus.NewDSPAStatus(dspa)
 
-	defer r.updateStatus(ctx, dspa, dspaStatus, log, req)
+	defer func() {
+		r.updateStatus(ctx, dspa, dspaStatus, log, req, params.appliedCABundleSource)
+	}()
 	defer func() {
 		if dspa.GetDeletionTimestamp() != nil {
 			return
@@ -528,7 +532,7 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 
 	if dspaPrereqsReady {
 		if params.postgreSQLWorkloadsGated {
-			err := errors.New("PostgreSQL pipeline workloads require the DSP rebase and MLMD removal")
+			err := errors.New(postgreSQLWorkloadsGatedMsg)
 			r.setStatusAsNotReady(config.APIServerReady, err, dspaStatus.SetApiServerStatus)
 			dspaStatus.SetDSPANotReady(err, config.FailingToDeploy)
 			return ctrl.Result{RequeueAfter: requeueTime}, nil
@@ -761,16 +765,26 @@ func (r *DSPAReconciler) checkAvailableKubernetesDSPAs(ctx context.Context, excl
 }
 
 func (r *DSPAReconciler) updateStatus(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication,
-	dspaStatus dspastatus.DSPAStatus, log logr.Logger, req ctrl.Request) {
-	r.refreshDspa(ctx, dspa, req, log)
-
-	// TODO: this is a workaround, handle deletion more gracefully
-	if dspa.DeletionTimestamp != nil {
-		return
+	dspaStatus dspastatus.DSPAStatus, log logr.Logger, req ctrl.Request, appliedCABundleSource string) {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
 	}
-	dspa.Status.Components = r.GetComponents(ctx, dspa)
-	dspa.Status.Conditions = dspaStatus.GetConditions()
-	err := r.Status().Update(ctx, dspa)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &dspav1.DataSciencePipelinesApplication{}
+		if err := reader.Get(ctx, req.NamespacedName, latest); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if latest.DeletionTimestamp != nil || latest.UID != dspa.UID {
+			return nil
+		}
+		if appliedCABundleSource != "" {
+			latest.Status.APIServerCABundleSource = appliedCABundleSource
+		}
+		latest.Status.Components = r.GetComponents(ctx, latest)
+		latest.Status.Conditions = dspaStatus.GetConditions()
+		return r.Status().Update(ctx, latest)
+	})
 	if err != nil {
 		log.Error(err, errorUpdatingDspaStatusMsg)
 	}
@@ -890,13 +904,6 @@ func (r *DSPAReconciler) evaluateCondition(ctx context.Context, dspa *dspav1.Dat
 	condition.Message = fmt.Sprintf("Component [%s] is deploying.", component)
 	return condition, nil
 
-}
-
-func (r *DSPAReconciler) refreshDspa(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication, req ctrl.Request, log logr.Logger) {
-	err := r.Get(ctx, req.NamespacedName, dspa)
-	if err != nil {
-		log.Info(err.Error())
-	}
 }
 
 func (r *DSPAReconciler) PublishMetrics(dspa *dspav1.DataSciencePipelinesApplication, metricsMap map[metav1.Condition]*prometheus.GaugeVec) {
