@@ -19,15 +19,12 @@ package controllers
 import (
 	"context"
 	"crypto/rand"
-	"errors"
 	"os"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	dspav1 "github.com/opendatahub-io/data-science-pipelines-operator/api/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -167,35 +164,4 @@ func TestPostgreSQLSchemaPrivileges(t *testing.T) {
 		err = checkPostgreSQL(db, password, options, nil, 5*time.Second)
 		require.ErrorContains(t, err, "read-only")
 	})
-}
-
-// Preserve the parse error's reason without logging connection settings.
-func redactPostgreSQLTestParseError(err error) error {
-	if err == nil {
-		return nil
-	}
-	parseErr, ok := errors.AsType[*pgconn.ParseConfigError](err)
-	if !ok {
-		return errors.New("invalid PostgreSQL connection settings")
-	}
-	redacted := *parseErr
-	redacted.ConnString = "<redacted>"
-	message := redacted.Error()
-	if cause := redacted.Unwrap(); cause != nil {
-		reason, found := strings.CutSuffix(message, " ("+cause.Error()+")")
-		if !found {
-			return errors.New("invalid PostgreSQL connection settings")
-		}
-		message = reason
-	}
-	return errors.New(message)
-}
-
-func TestPostgreSQLTestParseErrorRedaction(t *testing.T) {
-	_, err := pgx.ParseConfig("postgresql://localhost/db?password=test-password&connect_timeout=invalid-value")
-	require.Error(t, err)
-	diagnostic := redactPostgreSQLTestParseError(err)
-	require.ErrorContains(t, diagnostic, "invalid connect_timeout")
-	assert.NotContains(t, diagnostic.Error(), "test-password")
-	assert.NotContains(t, diagnostic.Error(), "invalid-value")
 }

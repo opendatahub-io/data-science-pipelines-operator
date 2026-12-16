@@ -225,7 +225,9 @@ func (s *ControllerSuite) TestMySQLToPostgreSQLKeepsAPIServerDeployment() {
 	deploymentKey := client.ObjectKey{Namespace: dspa.Namespace, Name: apiServerDefaultResourceNamePrefix + dspa.Name}
 	before := &appsv1.Deployment{}
 	require.Eventually(t, func() bool {
-		return k8sClient.Get(ctx, deploymentKey, before) == nil
+		return k8sClient.Get(ctx, deploymentKey, before) == nil &&
+			k8sClient.Get(ctx, key, dspa) == nil && dspa.Status.APIServerCABundleSource ==
+			"false:"+currentCA.ConfigMapName+"/"+currentCA.ConfigMapKey
 	}, 10*time.Second, 100*time.Millisecond)
 	assert.True(t, slices.ContainsFunc(before.Spec.Template.Spec.Containers, func(c corev1.Container) bool {
 		return c.Name == "ds-pipeline-api-server" && slices.Contains(c.Env, corev1.EnvVar{Name: "DBCONFIG_MYSQLCONFIG_PORT", Value: "3306"})
@@ -256,7 +258,7 @@ func (s *ControllerSuite) TestMySQLToPostgreSQLKeepsAPIServerDeployment() {
 		}
 		ready := meta.FindStatusCondition(dspa.Status.Conditions, config.APIServerReady)
 		return ready != nil && ready.Status == metav1.ConditionFalse &&
-			ready.Message == "PostgreSQL pipeline workloads require the DSP rebase and MLMD removal"
+			ready.Message == postgreSQLWorkloadsGatedMsg
 	}, 10*time.Second, 100*time.Millisecond)
 
 	after := &appsv1.Deployment{}
@@ -270,6 +272,11 @@ func (s *ControllerSuite) TestMySQLToPostgreSQLKeepsAPIServerDeployment() {
 	bundleAfter := &corev1.ConfigMap{}
 	require.NoError(t, k8sClient.Get(ctx, bundleKey, bundleAfter))
 	require.Equal(t, bundleBefore.Data, bundleAfter.Data)
+	// An edit to the mounted ConfigMap must not redirect the source used for refresh.
+	bundleAfter.Annotations = map[string]string{
+		"datasciencepipelinesapplications.opendatahub.io/ca-bundle-source": "false:untracked-ca/ca.crt",
+	}
+	require.NoError(t, k8sClient.Update(ctx, bundleAfter))
 
 	// Rotate the original CA while PostgreSQL uses a different source and filename.
 	source := &corev1.ConfigMap{}

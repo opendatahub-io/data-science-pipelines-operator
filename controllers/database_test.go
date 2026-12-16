@@ -447,3 +447,12 @@ func TestDontDeployDatabase(t *testing.T) {
 	assert.False(t, created)
 	assert.Nil(t, err)
 }
+
+func TestPostgreSQLTestParseErrorRedaction(t *testing.T) {
+	_, err := pgx.ParseConfig("postgresql://localhost/db?password=test-password&connect_timeout=invalid-value")
+	require.Error(t, err)
+	diagnostic := redactPostgreSQLTestParseError(err)
+	require.ErrorContains(t, diagnostic, "invalid connect_timeout")
+	assert.NotContains(t, diagnostic.Error(), "test-password")
+	assert.NotContains(t, diagnostic.Error(), "invalid-value")
+}

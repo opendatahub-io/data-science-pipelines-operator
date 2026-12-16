@@ -81,6 +81,27 @@ func TestExtractParams_WithEmptyDSPA(t *testing.T) {
 	assert.Nil(t, err)
 }
 
+func TestRefreshGatedCABundleWithoutRecordedSource(t *testing.T) {
+	ctx, _, reconciler := CreateNewTestObjects()
+	dspa := testutil.CreateEmptyDSPA()
+	dspa.UID = "test-dspa"
+	bundle := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      config.CustomDSPTrustedCAConfigMapNamePrefix + "-" + dspa.Name,
+			Namespace: dspa.Namespace,
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(dspa, dspav1.GroupVersion.WithKind("DataSciencePipelinesApplication")),
+			},
+		},
+		Data: map[string]string{config.CustomDSPTrustedCAConfigMapKey: "existing bundle"},
+	}
+	require.NoError(t, reconciler.Create(ctx, bundle))
+	require.ErrorContains(t, refreshGatedCABundle(ctx, reconciler.Client, dspa), "no CA source was recorded")
+	stored := &corev1.ConfigMap{}
+	require.NoError(t, reconciler.Get(ctx, client.ObjectKeyFromObject(bundle), stored))
+	assert.Equal(t, bundle.Data, stored.Data)
+}
+
 func TestExtractParams_CABundle(t *testing.T) {
 
 	ctx, _, client := CreateNewTestObjects()

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/url"
 	"strconv"
@@ -101,7 +102,7 @@ func (db *DBConnection) setupPostgreSQL(database *dspav1.Database) error {
 
 func (p *DSPAParams) setAPIServerPostgreSQLConfig() error {
 	db := p.DBConnection
-	options := db.PostgreSQLOptions
+	options := maps.Clone(db.PostgreSQLOptions)
 	options["search_path"] = pgx.Identifier{db.Schema}.Sanitize()
 	if options["sslmode"] == "verify-full" {
 		options["sslrootcert"] = "system"
