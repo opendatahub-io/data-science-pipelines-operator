@@ -133,4 +133,7 @@ jobs:
           ./collect_logs.sh --dspa-ns dspa-ext --dspo-ns "$OPERATOR_NS"
           ./collect_logs.sh --dspa-ns test-k8s-dspa --dspo-ns "$OPERATOR_NS"
           ./collect_logs.sh --dspa-ns test-dspa-mlflow --dspo-ns "$OPERATOR_NS"
+          ./collect_logs.sh --dspa-ns test-dspa-postgresql --dspo-ns "$OPERATOR_NS"
+          # The PostgreSQL server logs show TLS and authentication failures.
+          kubectl logs -n test-postgresql deployment/postgresql --all-containers || true
           exit 1

@@ -49,51 +49,6 @@ import (
 
 const MlmdIsRequired = "MLMD explicitly disabled in DSPA, but is a required component for DSP"
 
-// Refresh the mounted bundle from the sources recorded for the retained MySQL pods.
-func refreshGatedCABundle(ctx context.Context, kubeClient client.Client, dsp *dspa.DataSciencePipelinesApplication) error {
-	name := config.CustomDSPTrustedCAConfigMapNamePrefix + "-" + dsp.Name
-	current, err := util.GetConfigMap(ctx, name, dsp.Namespace, kubeClient)
-	if apierrs.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !metav1.IsControlledBy(current, dsp) || len(current.Data) != 1 {
-		return nil
-	}
-	if dsp.Status.APIServerCABundleSource == "" {
-		return errors.New("no CA source was recorded for the existing API server bundle before the switch to PostgreSQL")
-	}
-	podTLS, source, recorded := strings.Cut(dsp.Status.APIServerCABundleSource, ":")
-	if !recorded || (podTLS != "true" && podTLS != "false") {
-		return nil
-	}
-
-	var customCA *dspa.CABundle
-	if source != "" {
-		name, key, valid := strings.Cut(source, "/")
-		if !valid {
-			return nil
-		}
-		customCA = &dspa.CABundle{ConfigMapName: name, ConfigMapKey: key}
-	}
-	certs, err := collectAPICABundle(ctx, kubeClient, dsp.Namespace, customCA, podTLS == "true", false)
-	if err != nil || len(certs) == 0 {
-		return err
-	}
-
-	// Keep the filename already mounted by the running deployment.
-	bundle := string(bytes.Join(certs, []byte("\n")))
-	for key, data := range current.Data {
-		if data == bundle {
-			return nil
-		}
-		current.Data[key] = bundle
-	}
-	return kubeClient.Update(ctx, current)
-}
-
 func collectAPICABundle(ctx context.Context, kubeClient client.Client, namespace string, customCA *dspa.CABundle, podTLS, postgreSQL bool) ([][]byte, error) {
 	var certs [][]byte
 	appendCert := func(cert string) {
@@ -168,7 +123,6 @@ type DSPAParams struct {
 	APIServerPostgreSQLConfigJSON         string
 	APIServerPostgreSQLEnv                map[string]string
 	apiServerPostgreSQLCAHashInput        string
-	postgreSQLWorkloadsGated              bool
 	KubeRBACProxy                         string
 	SampleConfigJSON                      string
 	ScheduledWorkflow                     *dspa.ScheduledWorkflow
@@ -216,9 +170,8 @@ type DSPAParams struct {
 	// If this is defined, then we assume we have additional certs
 	// we need to leverage for tls connections within dsp apiserver
 	// pipeline pods
-	CustomCABundle        *dspa.CABundle
-	appliedCABundleSource string
-	DSPONamespace         string
+	CustomCABundle *dspa.CABundle
+	DSPONamespace  string
 	// ApplicationsNamespace is the platform namespace where MLflow and other platform apps are deployed.
 	// Set from APPLICATIONS_NAMESPACE, falling back to DSPO_NAMESPACE for standalone deployments that
 	// do not inject it. Used to look up the MLflow CR and to scope MLflow NetworkPolicy peers.
@@ -928,11 +881,6 @@ func (p *DSPAParams) LoadMlmdCertificates(ctx context.Context, client client.Cli
 func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePipelinesApplication, client client.Client, loggr logr.Logger) error {
 	p.Name = dsp.Name
 	p.Namespace = dsp.Namespace
-	if p.postgreSQLWorkloadsGated {
-		if err := refreshGatedCABundle(ctx, client, dsp); err != nil {
-			loggr.Error(err, "Failed to refresh the CA bundle for retained MySQL workloads", "dspa", dsp.Name, "namespace", dsp.Namespace)
-		}
-	}
 	p.DSPONamespace = os.Getenv("DSPO_NAMESPACE")
 	p.ApplicationsNamespace = strings.TrimSpace(os.Getenv("APPLICATIONS_NAMESPACE"))
 	if p.ApplicationsNamespace == "" {
@@ -1216,39 +1164,33 @@ func (p *DSPAParams) ExtractParams(ctx context.Context, dsp *dspa.DataSciencePip
 				ConfigMapName: fmt.Sprintf("%s-%s", config.CustomDSPTrustedCAConfigMapNamePrefix, p.Name),
 			}
 
-			if !p.postgreSQLWorkloadsGated {
-				// Combine certs into a single configmap field
-				customCABundleCert := &v1.ConfigMap{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      p.CustomCABundle.ConfigMapName,
-						Namespace: p.Namespace,
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion:         dsp.APIVersion,
-								Kind:               dsp.Kind,
-								Name:               dsp.Name,
-								UID:                dsp.UID,
-								Controller:         util.BoolPointer(true),
-								BlockOwnerDeletion: util.BoolPointer(true),
-							},
+			// Combine certs into a single configmap field
+			customCABundleCert := &v1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      p.CustomCABundle.ConfigMapName,
+					Namespace: p.Namespace,
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion:         dsp.APIVersion,
+							Kind:               dsp.Kind,
+							Name:               dsp.Name,
+							UID:                dsp.UID,
+							Controller:         util.BoolPointer(true),
+							BlockOwnerDeletion: util.BoolPointer(true),
 						},
 					},
+				},
 
-					Data: map[string]string{
-						p.CustomCABundle.ConfigMapKey: string(bytes.Join(p.APICustomPemCerts, []byte("\n"))),
-					},
-				}
-				if err := client.Create(ctx, customCABundleCert); apierrs.IsAlreadyExists(err) {
-					if err := client.Update(ctx, customCABundleCert); err != nil {
-						return err
-					}
-				} else if err != nil {
+				Data: map[string]string{
+					p.CustomCABundle.ConfigMapKey: string(bytes.Join(p.APICustomPemCerts, []byte("\n"))),
+				},
+			}
+			if err := client.Create(ctx, customCABundleCert); apierrs.IsAlreadyExists(err) {
+				if err := client.Update(ctx, customCABundleCert); err != nil {
 					return err
 				}
-				p.appliedCABundleSource = fmt.Sprintf("%t:", p.PodToPodTLS)
-				if ref := p.APIServer.CABundle; ref != nil {
-					p.appliedCABundleSource += ref.ConfigMapName + "/" + ref.ConfigMapKey
-				}
+			} else if err != nil {
+				return err
 			}
 
 			// We need to update the default SSL_CERT_DIR to include

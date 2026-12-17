@@ -86,6 +86,8 @@ INTTEST_VERIFY_KIND_WEBHOOK_TLS ?= false
 INTTEST_SKIP_DEPLOY ?= false
 INTTEST_SKIP_CLEANUP ?= false
 INTTEST_AWF_MANAGEMENT_STATE ?= Managed
+# Optional regular expression selecting which integration suite methods run.
+INTTEST_TESTIFY_M ?=
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
@@ -162,7 +164,7 @@ functest: manifests generate fmt vet envtest ## Run tests.
 .PHONY: integrationtest
 integrationtest: ## Run integration tests
 	cd tests && \
-	go test . --tags=test_integration -v -timeout=20m -kubeconfig="${KUBECONFIGPATH}" -k8sApiServerHost="${K8SAPISERVERHOST}" -operatorNamespace="$(OPERATOR_NS)" -verifyKindWebhookTLS="$(INTTEST_VERIFY_KIND_WEBHOOK_TLS)" -DSPANamespace="${DSPANAMESPACE}" -DSPAPath="${DSPAPATH}" -endpointType="${ENDPOINT_TYPE}" -ObjectStorageNamespace="${OBJECTSTORAGENAMESPACE}" -ArgoWorkflowsControllersManagementState="$(INTTEST_AWF_MANAGEMENT_STATE)" -skipDeploy="$(INTTEST_SKIP_DEPLOY)" -skipCleanup="$(INTTEST_SKIP_CLEANUP)"
+	go test . --tags=test_integration -v -timeout=20m -kubeconfig="${KUBECONFIGPATH}" -k8sApiServerHost="${K8SAPISERVERHOST}" -operatorNamespace="$(OPERATOR_NS)" -verifyKindWebhookTLS="$(INTTEST_VERIFY_KIND_WEBHOOK_TLS)" -DSPANamespace="${DSPANAMESPACE}" -DSPAPath="${DSPAPATH}" -endpointType="${ENDPOINT_TYPE}" -ObjectStorageNamespace="${OBJECTSTORAGENAMESPACE}" -ArgoWorkflowsControllersManagementState="$(INTTEST_AWF_MANAGEMENT_STATE)" -skipDeploy="$(INTTEST_SKIP_DEPLOY)" -skipCleanup="$(INTTEST_SKIP_CLEANUP)" $(if $(INTTEST_TESTIFY_M),-testify.m='$(INTTEST_TESTIFY_M)')
 
 .PHONY: aipipelines-e2e-test
 aipipelines-e2e-test: ## Test module/operand lifecycle on a dedicated cluster with a test-labeled module fixture.

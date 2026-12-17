@@ -26,6 +26,10 @@ DSPA_K8S_NAME="test-k8s-dspa"
 DSPA_MLFLOW_NAMESPACE="test-dspa-mlflow"
 RUSTFS_NAMESPACE="test-rustfs"
 MARIADB_NAMESPACE="test-mariadb"
+POSTGRESQL_NAMESPACE="test-postgresql"
+POSTGRESQL_HOST="postgresql.${POSTGRESQL_NAMESPACE}.svc.cluster.local"
+DSPA_POSTGRESQL_NAMESPACE="test-dspa-postgresql"
+DSPA_POSTGRESQL_NAME="test-dspa-postgresql"
 PYPISERVER_NAMESPACE="test-pypiserver"
 CERT_MANAGER_NAMESPACE="cert-manager"
 ARGO_NAMESPACE="argo"
@@ -42,6 +46,7 @@ DSPA_K8S_PATH="${GIT_WORKSPACE}/tests/resources/dspa-k8s.yaml"
 DSPA_MLFLOW_PATH="${GIT_WORKSPACE}/tests/resources/dspa-mlflow-lite.yaml"
 DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE="test-dspa-custom-sa"
 DSPA_CUSTOM_SERVICE_ACCOUNTS_PATH="${GIT_WORKSPACE}/tests/resources/dspa-custom-service-accounts.yaml"
+DSPA_POSTGRESQL_PATH="${GIT_WORKSPACE}/tests/resources/dspa-postgresql.yaml"
 DSPA_MLFLOW_NAME="test-dspa-mlflow"
 MLFLOW_NAMESPACE="${MLFLOW_NAMESPACE:-opendatahub}"
 MLFLOW_CA_BUNDLE_NAME="${MLFLOW_CA_BUNDLE_NAME:-mlflow-ca-bundle}"
@@ -287,6 +292,72 @@ deploy_mariadb() {
   ( cd "${GIT_WORKSPACE}/.github/resources/mariadb" && kubectl -n $MARIADB_NAMESPACE apply -k . )
 }
 
+# Deploys PostgreSQL with a server certificate signed by a CA generated for
+# this run. The DSPA namespace gets the CA and the pipeline role's password.
+deploy_postgresql() {
+  echo "---------------------------------"
+  echo "Create PostgreSQL Namespaces"
+  echo "---------------------------------"
+  kubectl create namespace "$POSTGRESQL_NAMESPACE"
+  kubectl get namespace "$DSPA_POSTGRESQL_NAMESPACE" >/dev/null 2>&1 || \
+  kubectl create namespace "$DSPA_POSTGRESQL_NAMESPACE"
+  echo "---------------------------------"
+  echo "Generate PostgreSQL TLS certificates"
+  echo "---------------------------------"
+  local certs_dir
+  certs_dir="$(mktemp -d)"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=DSPO PostgreSQL test CA" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout "$certs_dir/ca.key" -out "$certs_dir/ca.crt"
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=${POSTGRESQL_HOST}" \
+    -keyout "$certs_dir/tls.key" -out "$certs_dir/tls.csr"
+  cat > "$certs_dir/server.ext" <<EXT
+basicConstraints=CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:${POSTGRESQL_HOST},DNS:postgresql.${POSTGRESQL_NAMESPACE}.svc,DNS:postgresql.${POSTGRESQL_NAMESPACE},DNS:postgresql
+EXT
+  openssl x509 -req -in "$certs_dir/tls.csr" -CA "$certs_dir/ca.crt" -CAkey "$certs_dir/ca.key" \
+    -CAcreateserial -days 2 -extfile "$certs_dir/server.ext" -out "$certs_dir/tls.crt"
+  kubectl create secret tls postgresql-tls -n "$POSTGRESQL_NAMESPACE" \
+    --cert="$certs_dir/tls.crt" --key="$certs_dir/tls.key"
+  kubectl create configmap postgresql-ca -n "$DSPA_POSTGRESQL_NAMESPACE" \
+    --from-file=ca.crt="$certs_dir/ca.crt"
+  rm -rf "$certs_dir"
+  echo "---------------------------------"
+  echo "Deploy PostgreSQL"
+  echo "---------------------------------"
+  kubectl -n "$POSTGRESQL_NAMESPACE" apply -k "${GIT_WORKSPACE}/.github/resources/postgresql"
+  local pipelines_password
+  pipelines_password="$(kubectl get secret postgresql-credentials -n "$POSTGRESQL_NAMESPACE" \
+    -o jsonpath='{.data.pipelines-password}' | base64 -d)"
+  kubectl create secret generic postgresql-credentials -n "$DSPA_POSTGRESQL_NAMESPACE" \
+    --from-literal=password="$pipelines_password"
+}
+
+wait_for_postgresql() {
+  echo "---------------------------------"
+  echo "Wait for PostgreSQL"
+  echo "---------------------------------"
+  kubectl wait -n "$POSTGRESQL_NAMESPACE" --timeout=180s --for=condition=Available=true deployment postgresql
+}
+
+verify_postgresql_requires_tls() {
+  echo "---------------------------------"
+  echo "Verify PostgreSQL rejects plaintext connections"
+  echo "---------------------------------"
+  if kubectl exec -n "$POSTGRESQL_NAMESPACE" deployment/postgresql -- /bin/sh -c \
+    'PGPASSWORD="$PIPELINES_PASSWORD" psql "host=127.0.0.1 dbname=pipelines user=pipelines sslmode=disable" \
+    -Atc "SELECT 1"' >/dev/null 2>&1; then
+    echo "PostgreSQL accepted a plaintext TCP connection" >&2
+    return 1
+  fi
+
+  kubectl exec -n "$POSTGRESQL_NAMESPACE" deployment/postgresql -- /bin/sh -c \
+    'PGPASSWORD="$PIPELINES_PASSWORD" psql "host=127.0.0.1 dbname=pipelines user=pipelines sslmode=require" \
+    -Atc "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"' | grep -qx t
+}
+
 deploy_pypi_server() {
   echo "---------------------------------"
   echo "Create Pypiserver Namespace"
@@ -522,6 +593,24 @@ run_tests_dspa_k8s() {
     verify_kind_webhook_tls=true
   fi
   ( cd $GIT_WORKSPACE && make integrationtest INTTEST_VERIFY_KIND_WEBHOOK_TLS="$verify_kind_webhook_tls" OPERATOR_NS="$OPERATOR_NS" K8SAPISERVERHOST=${K8SAPISERVERHOST} DSPANAMESPACE=${DSPA_K8S_NAMESPACE} DSPAPATH=${DSPA_K8S_PATH} ENDPOINT_TYPE=${ENDPOINT_TYPE} INTTEST_AWF_MANAGEMENT_STATE=${AWF_MANAGEMENT_STATE} INTTEST_SKIP_DEPLOY=${SKIP_DEPLOY} INTTEST_SKIP_CLEANUP=${SKIP_CLEANUP})
+}
+
+run_tests_dspa_postgresql() {
+  echo "---------------------------------"
+  echo "Run tests for DSPA with customer-managed PostgreSQL"
+  echo "---------------------------------"
+  if [ "$SKIP_DEPLOY" = true ] && ! kubectl get namespace "$DSPA_POSTGRESQL_NAMESPACE" >/dev/null 2>&1; then
+    echo "Skipping PostgreSQL suite: --skip-deploy set and fixture not found"
+    return 0
+  fi
+  # Only the PostgreSQL tests run against this DSPA. They rotate the server
+  # certificate through the TLS Secret and Deployment named below.
+  (
+    cd "$GIT_WORKSPACE" && \
+    DSPO_TEST_POSTGRES_TLS_SECRET="${POSTGRESQL_NAMESPACE}/postgresql-tls" \
+    DSPO_TEST_POSTGRES_DEPLOYMENT="${POSTGRESQL_NAMESPACE}/postgresql" \
+    make integrationtest OPERATOR_NS="$OPERATOR_NS" K8SAPISERVERHOST="$K8SAPISERVERHOST" DSPANAMESPACE="$DSPA_POSTGRESQL_NAMESPACE" DSPAPATH="$DSPA_POSTGRESQL_PATH" ENDPOINT_TYPE="$ENDPOINT_TYPE" INTTEST_AWF_MANAGEMENT_STATE="$AWF_MANAGEMENT_STATE" INTTEST_SKIP_DEPLOY="$SKIP_DEPLOY" INTTEST_SKIP_CLEANUP="$SKIP_CLEANUP" INTTEST_TESTIFY_M=PostgreSQL
+  )
 }
 
 run_tests_dspa_custom_service_accounts() {
@@ -785,10 +874,14 @@ setup_kind_requirements() {
   enable_aipipelines_module
   deploy_rustfs kind
   deploy_mariadb
+  # The PostgreSQL fixture runs as root, so it is deployed only on Kind.
+  deploy_postgresql
   deploy_pypi_server
   wait_for_dspo_dependencies
   wait_for_dependencies
+  wait_for_postgresql
   verify_mariadb_requires_tls
+  verify_postgresql_requires_tls
   upload_python_packages_to_pypi_server
   create_dspa_namespace
   create_namespace_dspa_external_connections
@@ -803,6 +896,7 @@ setup_kind_requirements() {
   configure_kind_service_ca "$DSPA_K8S_NAMESPACE" "$DSPA_K8S_NAME"
   configure_kind_service_ca "$DSPA_MLFLOW_NAMESPACE" "$DSPA_MLFLOW_NAME"
   configure_kind_service_ca "$DSPA_CUSTOM_SERVICE_ACCOUNTS_NAMESPACE" "test-dspa-custom-sa"
+  configure_kind_service_ca "$DSPA_POSTGRESQL_NAMESPACE" "$DSPA_POSTGRESQL_NAME"
   apply_pip_server_configmap
 }
 
@@ -1057,6 +1151,9 @@ run_tests
 run_tests_dspa_k8s
 run_tests_dspa_external_connections
 run_tests_dspa_custom_service_accounts
+if [ "$TARGET" = "kind" ]; then
+  run_tests_dspa_postgresql
+fi
 
 if [ "$MODULAR" = true ]; then
   export KUBECONFIG="${KUBECONFIGPATH:-${KUBECONFIG:-$HOME/.kube/config}}"
