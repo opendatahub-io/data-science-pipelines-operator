@@ -96,7 +96,7 @@ spec:
               app: mariadb-{{ .Name }}
               component: data-science-pipelines
     {{ else }}
-    # External MySQL is allowed by destination port only.
+    # An external database is allowed by destination port only.
     - ports:
         - protocol: TCP
           port: {{ .DBConnection.Port }}

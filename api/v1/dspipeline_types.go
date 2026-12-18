@@ -687,7 +687,9 @@ func (c *CredentialsMode) IsFromEnv() bool {
 }
 
 type DSPAStatus struct {
-	// APIServerCABundleSource records the CA source settings last applied to the API server.
+	// Deprecated: APIServerCABundleSource is no longer set or read by the operator.
+	// It is retained only for CRD schema compatibility.
+	// +kubebuilder:validation:Optional
 	APIServerCABundleSource string `json:"apiServerCABundleSource,omitempty"`
 	// +kubebuilder:validation:Optional
 	Components ComponentStatus    `json:"components,omitempty"`

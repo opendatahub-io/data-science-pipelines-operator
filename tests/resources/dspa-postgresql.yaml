@@ -1,0 +1,63 @@
+apiVersion: datasciencepipelinesapplications.opendatahub.io/v1
+kind: DataSciencePipelinesApplication
+metadata:
+  name: test-dspa-postgresql
+spec:
+  dspVersion: v2
+  podToPodTLS: false
+  apiServer:
+    deploy: true
+    enableOauth: false
+    enableSamplePipeline: false
+    # Trusts the CA that signed the PostgreSQL server certificate. The
+    # connection uses sslmode=verify-full, which DSPO sets by default.
+    cABundle:
+      configMapName: postgresql-ca
+      configMapKey: ca.crt
+    resources:
+      limits:
+        cpu: 20m
+        memory: 500Mi
+      requests:
+        cpu: 20m
+        memory: 100Mi
+  scheduledWorkflow:
+    deploy: true
+    resources:
+      limits:
+        cpu: 20m
+        memory: 500Mi
+      requests:
+        cpu: 20m
+        memory: 100Mi
+  persistenceAgent:
+    deploy: true
+    resources:
+      limits:
+        cpu: 20m
+        memory: 500Mi
+      requests:
+        cpu: 20m
+        memory: 100Mi
+  database:
+    externalDB:
+      engine: postgresql
+      host: postgresql.test-postgresql.svc.cluster.local
+      pipelineDBName: pipelines
+      schema: pipelines_app
+      username: pipelines
+      passwordSecret:
+        name: postgresql-credentials
+        key: password
+  objectStorage:
+    minio:
+      deploy: true
+      image: 'quay.io/opendatahub/minio:RELEASE.2019-08-14T20-37-41Z-license-compliance'
+      pvcSize: 500Mi
+      resources:
+        limits:
+          cpu: 20m
+          memory: 500Mi
+        requests:
+          cpu: 20m
+          memory: 100Mi

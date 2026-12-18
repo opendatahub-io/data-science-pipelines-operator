@@ -62,4 +62,21 @@ go test ./... --tags=test_integration -v \
 
 The `skipDeploy` and `skipCleanup` flags are independent, and can be added/left out as needed for your use case.
 
+#### PostgreSQL
+
+The PostgreSQL tests skip unless the DSPA under test uses
+`spec.database.externalDB.engine: postgresql`. The CA rotation test also skips
+unless `DSPO_TEST_POSTGRES_TLS_SECRET` and `DSPO_TEST_POSTGRES_DEPLOYMENT` are
+set to `<namespace>/<name>`. On Kind, `.github/scripts/tests/tests.sh` deploys
+the fixture in [`.github/resources/postgresql`](../.github/resources/postgresql)
+and runs them like this:
+
+```bash
+DSPO_TEST_POSTGRES_TLS_SECRET=test-postgresql/postgresql-tls \
+DSPO_TEST_POSTGRES_DEPLOYMENT=test-postgresql/postgresql \
+make integrationtest INTTEST_TESTIFY_M=PostgreSQL \
+  K8SAPISERVERHOST=${TARGET_CLUSTER} KUBECONFIGPATH=${KUBECONFIG_PATH} \
+  DSPANAMESPACE=test-dspa-postgresql DSPAPATH=${PWD}/tests/resources/dspa-postgresql.yaml
+```
+
 [kind-workflow]: ../.github/workflows/kind-integration.yml

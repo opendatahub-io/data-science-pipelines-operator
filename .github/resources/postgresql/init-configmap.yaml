@@ -1,0 +1,32 @@
+kind: ConfigMap
+apiVersion: v1
+metadata:
+  name: postgresql-init
+  labels:
+    app: postgresql
+data:
+  # Runs once when the data directory is initialized. It pre-provisions the
+  # database and schema with a restricted role: CONNECT on the pipeline
+  # database and USAGE, CREATE on its schema, without CREATEDB or access to the
+  # postgres maintenance database.
+  10-pipelines.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres \
+      --set pipelines_password="$PIPELINES_PASSWORD" <<'SQL'
+    CREATE ROLE pipelines LOGIN PASSWORD :'pipelines_password' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+    CREATE DATABASE pipelines;
+    REVOKE ALL ON DATABASE pipelines FROM PUBLIC;
+    GRANT CONNECT ON DATABASE pipelines TO pipelines;
+    REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
+    REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;
+    \connect pipelines
+    REVOKE ALL ON SCHEMA public FROM PUBLIC;
+    CREATE SCHEMA pipelines_app;
+    GRANT USAGE, CREATE ON SCHEMA pipelines_app TO pipelines;
+    SQL
+    # Accept TCP connections only over TLS.
+    cat > "$PGDATA/pg_hba.conf" <<'HBA'
+    local all all trust
+    hostssl all all all scram-sha-256
+    HBA
