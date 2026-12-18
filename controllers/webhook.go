@@ -35,6 +35,8 @@ const operatorName = "data-science-pipelines-operator-controller-manager"
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=mutatingwebhookconfigurations,verbs=get;update;list;watch;patch;delete,resourceNames=pipelineversions.pipelines.kubeflow.org
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingwebhookconfigurations,verbs=create
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingwebhookconfigurations,verbs=get;update;list;watch;patch;delete,resourceNames=pipelineversions.pipelines.kubeflow.org
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=create
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=get;update;delete,resourceNames=ds-pipelines-webhook
 
 func (r *DSPAReconciler) ReconcileWebhook(ctx context.Context, params *DSPAParams) error {
 	log := r.Log.WithValues("namespace", params.DSPONamespace)

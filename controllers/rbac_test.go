@@ -20,13 +20,17 @@ package controllers
 import (
 	"bufio"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
+	argoassets "github.com/opendatahub-io/data-science-pipelines-operator/config/argo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
 )
@@ -158,16 +162,31 @@ func TestNoWildcardsInClusterRoles(t *testing.T) {
 	}
 }
 
-// TestNoWildcardsInRoleTemplates discovers all Role templates via glob and
+// roleTemplatePaths returns every Role template under config/internal at any
+// depth. RoleBinding templates are excluded: they carry no RBAC rules.
+func roleTemplatePaths(t *testing.T) []string {
+	t.Helper()
+	var templates []string
+	err := filepath.WalkDir("../config/internal", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name := d.Name()
+		if !d.IsDir() && strings.HasPrefix(name, "role") && strings.HasSuffix(name, ".yaml.tmpl") &&
+			!strings.HasPrefix(name, "rolebinding") {
+			templates = append(templates, path)
+		}
+		return nil
+	})
+	assert.NoError(t, err)
+	assert.NotEmpty(t, templates, "no role templates found under config/internal — check WalkDir filter")
+	return templates
+}
+
+// TestNoWildcardsInRoleTemplates discovers all Role templates and
 // scans them for YAML-style wildcard entries ('*').
 func TestNoWildcardsInRoleTemplates(t *testing.T) {
-	matches, err := filepath.Glob("../config/internal/**/role*.yaml.tmpl")
-	assert.NoError(t, err)
-	// Also check nested directories that glob ** doesn't recurse into.
-	nested, err := filepath.Glob("../config/internal/*/*/role*.yaml.tmpl")
-	assert.NoError(t, err)
-	templates := append(matches, nested...)
-	assert.NotEmpty(t, templates, "no role templates found — check glob pattern")
+	templates := roleTemplatePaths(t)
 
 	for _, path := range templates {
 		t.Run(path, func(t *testing.T) {
@@ -278,6 +297,77 @@ func parseRole(t *testing.T, path string) []rbacv1.PolicyRule {
 	return role.Rules
 }
 
+func TestOperatorRolesOmitUnusedPermissions(t *testing.T) {
+	const dspa = "datasciencepipelinesapplications.opendatahub.io/datasciencepipelinesapplications"
+	perms := loadOperatorPermissions(t)
+	for _, permission := range []string{
+		"/secrets/patch",
+		dspa + "/create",
+		dspa + "/patch",
+		dspa + "/status/get",
+		dspa + "/status/patch",
+	} {
+		assert.False(t, perms[permission], "unexpected operator permission %q", permission)
+	}
+	assert.Contains(t, perms, dspa+"/update")
+	assert.Contains(t, perms, dspa+"/status/update")
+
+	for permission := range perms {
+		assert.False(t, strings.HasPrefix(permission, "/persistentvolumes/"), "unexpected operator permission %q", permission)
+	}
+
+	// Roles granted to workload ServiceAccounts must not read PersistentVolumes
+	// either. The operator ClusterRoles were checked above; cover every Role
+	// template shipped in the internal manifests.
+	for _, path := range roleTemplatePaths(t) {
+		t.Run(path, func(t *testing.T) {
+			for _, rule := range parseRoleTemplate(t, path) {
+				assert.NotContains(t, rule.Resources, "persistentvolumes",
+					"%s must not grant PersistentVolume access", path)
+			}
+		})
+	}
+}
+
+func TestOperatorClusterRoleAccessIsScoped(t *testing.T) {
+	rules := append(parseRole(t, "../config/rbac/role.yaml"), parseRole(t, "../config/rbac/argo_role.yaml")...)
+	var clusterRoleRules []rbacv1.PolicyRule
+	for _, rule := range rules {
+		if slices.Contains(rule.APIGroups, rbacv1.GroupName) && slices.Contains(rule.Resources, "clusterroles") {
+			clusterRoleRules = append(clusterRoleRules, rule)
+		}
+	}
+
+	assets, err := argoassets.Objects("test-namespace")
+	require.NoError(t, err)
+	wantNames := map[string]bool{k8sWebhookName: true}
+	for _, asset := range assets {
+		if asset.GetKind() == "ClusterRole" {
+			wantNames[asset.GetName()] = true
+		}
+	}
+	for _, verb := range []string{"get", "update", "delete"} {
+		names := make(map[string]bool)
+		for _, rule := range clusterRoleRules {
+			if !slices.Contains(rule.Verbs, verb) {
+				continue
+			}
+			assert.NotEmpty(t, rule.ResourceNames, "operator can %s arbitrary ClusterRoles", verb)
+			for _, name := range rule.ResourceNames {
+				names[name] = true
+			}
+		}
+		assert.Equal(t, wantNames, names, "allowed ClusterRole names for %s", verb)
+	}
+
+	for _, verb := range []string{"create", "list", "watch"} {
+		allowed := slices.ContainsFunc(clusterRoleRules, func(rule rbacv1.PolicyRule) bool {
+			return len(rule.ResourceNames) == 0 && slices.Contains(rule.Verbs, verb)
+		})
+		assert.True(t, allowed, "operator needs ClusterRole %s without a name restriction", verb)
+	}
+}
+
 func assertPermissionsCovered(t *testing.T, operatorPerms map[string]bool, rules []rbacv1.PolicyRule) {
 	t.Helper()
 	for perm := range collectPermissions(rules) {
@@ -292,19 +382,9 @@ func assertPermissionsCovered(t *testing.T, operatorPerms map[string]bool, rules
 func TestOperatorRolesAreSupersetOfRoleTemplates(t *testing.T) {
 	operatorPerms := loadOperatorPermissions(t)
 
-	templates := map[string]string{
-		"workflow-controller": "../config/internal/workflow-controller/role.yaml.tmpl",
-		"pipeline-runner":     "../config/internal/apiserver/default/role_pipeline-runner.yaml.tmpl",
-		"ds-pipeline-metrics": "../config/internal/apiserver/default/role_ds-pipeline-metrics.yaml.tmpl",
-	}
-
-	for name, path := range templates {
-		t.Run(name, func(t *testing.T) {
-			rules := parseRoleTemplate(t, path)
-			if rules == nil {
-				t.Skip("could not parse template")
-			}
-			assertPermissionsCovered(t, operatorPerms, rules)
+	for _, path := range roleTemplatePaths(t) {
+		t.Run(path, func(t *testing.T) {
+			assertPermissionsCovered(t, operatorPerms, parseRoleTemplate(t, path))
 		})
 	}
 }
