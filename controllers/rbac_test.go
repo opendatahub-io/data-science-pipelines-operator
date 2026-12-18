@@ -20,6 +20,7 @@ package controllers
 import (
 	"bufio"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -161,16 +162,31 @@ func TestNoWildcardsInClusterRoles(t *testing.T) {
 	}
 }
 
-// TestNoWildcardsInRoleTemplates discovers all Role templates via glob and
+// roleTemplatePaths returns every Role template under config/internal at any
+// depth. RoleBinding templates are excluded: they carry no RBAC rules.
+func roleTemplatePaths(t *testing.T) []string {
+	t.Helper()
+	var templates []string
+	err := filepath.WalkDir("../config/internal", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name := d.Name()
+		if !d.IsDir() && strings.HasPrefix(name, "role") && strings.HasSuffix(name, ".yaml.tmpl") &&
+			!strings.HasPrefix(name, "rolebinding") {
+			templates = append(templates, path)
+		}
+		return nil
+	})
+	assert.NoError(t, err)
+	assert.NotEmpty(t, templates, "no role templates found under config/internal — check WalkDir filter")
+	return templates
+}
+
+// TestNoWildcardsInRoleTemplates discovers all Role templates and
 // scans them for YAML-style wildcard entries ('*').
 func TestNoWildcardsInRoleTemplates(t *testing.T) {
-	matches, err := filepath.Glob("../config/internal/**/role*.yaml.tmpl")
-	assert.NoError(t, err)
-	// Also check nested directories that glob ** doesn't recurse into.
-	nested, err := filepath.Glob("../config/internal/*/*/role*.yaml.tmpl")
-	assert.NoError(t, err)
-	templates := append(matches, nested...)
-	assert.NotEmpty(t, templates, "no role templates found — check glob pattern")
+	templates := roleTemplatePaths(t)
 
 	for _, path := range templates {
 		t.Run(path, func(t *testing.T) {
@@ -299,6 +315,18 @@ func TestOperatorRolesOmitUnusedPermissions(t *testing.T) {
 	for permission := range perms {
 		assert.False(t, strings.HasPrefix(permission, "/persistentvolumes/"), "unexpected operator permission %q", permission)
 	}
+
+	// Roles granted to workload ServiceAccounts must not read PersistentVolumes
+	// either. The operator ClusterRoles were checked above; cover every Role
+	// template shipped in the internal manifests.
+	for _, path := range roleTemplatePaths(t) {
+		t.Run(path, func(t *testing.T) {
+			for _, rule := range parseRoleTemplate(t, path) {
+				assert.NotContains(t, rule.Resources, "persistentvolumes",
+					"%s must not grant PersistentVolume access", path)
+			}
+		})
+	}
 }
 
 func TestOperatorClusterRoleAccessIsScoped(t *testing.T) {
@@ -354,19 +382,9 @@ func assertPermissionsCovered(t *testing.T, operatorPerms map[string]bool, rules
 func TestOperatorRolesAreSupersetOfRoleTemplates(t *testing.T) {
 	operatorPerms := loadOperatorPermissions(t)
 
-	templates := map[string]string{
-		"workflow-controller": "../config/internal/workflow-controller/role.yaml.tmpl",
-		"pipeline-runner":     "../config/internal/apiserver/default/role_pipeline-runner.yaml.tmpl",
-		"ds-pipeline-metrics": "../config/internal/apiserver/default/role_ds-pipeline-metrics.yaml.tmpl",
-	}
-
-	for name, path := range templates {
-		t.Run(name, func(t *testing.T) {
-			rules := parseRoleTemplate(t, path)
-			if rules == nil {
-				t.Skip("could not parse template")
-			}
-			assertPermissionsCovered(t, operatorPerms, rules)
+	for _, path := range roleTemplatePaths(t) {
+		t.Run(path, func(t *testing.T) {
+			assertPermissionsCovered(t, operatorPerms, parseRoleTemplate(t, path))
 		})
 	}
 }
