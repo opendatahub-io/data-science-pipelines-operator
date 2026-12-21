@@ -61,7 +61,6 @@ const (
 	k8sWebhookName                = "ds-pipelines-webhook"
 	mlflowCRName                  = "mlflow"
 	DefaultMLflowEndpointCacheTTL = 45 * time.Second
-	postgreSQLWorkloadsGatedMsg   = "PostgreSQL pipeline workloads require the DSP rebase and MLMD removal"
 )
 
 // DSPAReconciler reconciles a DSPAParams object
@@ -378,7 +377,7 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	dspaStatus := dspastatus.NewDSPAStatus(dspa)
 
 	defer func() {
-		r.updateStatus(ctx, dspa, dspaStatus, log, req, params.appliedCABundleSource)
+		r.updateStatus(ctx, dspa, dspaStatus, log, req)
 	}()
 	defer func() {
 		if dspa.GetDeletionTimestamp() != nil {
@@ -479,9 +478,6 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 
 	requeueTime := config.GetDurationConfigWithDefault(config.RequeueTimeConfigName, config.DefaultRequeueTime)
 
-	// Hold PostgreSQL workloads until the rebased API server and MLMD removal are integrated.
-	params.postgreSQLWorkloadsGated = params.usingPostgreSQL(dspa)
-
 	// ExtractParams resolves CR fields, operator config, and cluster references before any component
 	// reconciles. Failures here block the whole reconcile; we surface them on APIServerReady
 	// and the API server is the first workload that consumes these parameters—without inventing a
@@ -532,13 +528,6 @@ func (r *DSPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	managedPipelinesRequeue := false
 
 	if dspaPrereqsReady {
-		if params.postgreSQLWorkloadsGated {
-			err := errors.New(postgreSQLWorkloadsGatedMsg)
-			r.setStatusAsNotReady(config.APIServerReady, err, dspaStatus.SetApiServerStatus)
-			dspaStatus.SetDSPANotReady(err, config.FailingToDeploy)
-			return ctrl.Result{RequeueAfter: requeueTime}, nil
-		}
-
 		// Manage Common Manifests
 		err = r.ReconcileCommon(dspa, params)
 		if err != nil {
@@ -766,7 +755,7 @@ func (r *DSPAReconciler) checkAvailableKubernetesDSPAs(ctx context.Context, excl
 }
 
 func (r *DSPAReconciler) updateStatus(ctx context.Context, dspa *dspav1.DataSciencePipelinesApplication,
-	dspaStatus dspastatus.DSPAStatus, log logr.Logger, req ctrl.Request, appliedCABundleSource string) {
+	dspaStatus dspastatus.DSPAStatus, log logr.Logger, req ctrl.Request) {
 	reader := r.APIReader
 	if reader == nil {
 		reader = r.Client
@@ -778,9 +767,6 @@ func (r *DSPAReconciler) updateStatus(ctx context.Context, dspa *dspav1.DataScie
 		}
 		if latest.DeletionTimestamp != nil || latest.UID != dspa.UID {
 			return nil
-		}
-		if appliedCABundleSource != "" {
-			latest.Status.APIServerCABundleSource = appliedCABundleSource
 		}
 		latest.Status.Components = r.GetComponents(ctx, latest)
 		latest.Status.Conditions = dspaStatus.GetConditions()
@@ -978,10 +964,51 @@ func (r *DSPAReconciler) GetComponents(ctx context.Context, dspa *dspav1.DataSci
 	return status
 }
 
+const apiServerCABundleConfigMapIndex = "spec.apiServer.cABundle.configMapName"
+
+func indexAPIServerCABundleConfigMap(o client.Object) []string {
+	dspa, ok := o.(*dspav1.DataSciencePipelinesApplication)
+	if !ok || dspa.Spec.APIServer == nil || dspa.Spec.APIServer.CABundle == nil ||
+		dspa.Spec.APIServer.CABundle.ConfigMapName == "" {
+		return nil
+	}
+	return []string{dspa.Spec.APIServer.CABundle.ConfigMapName}
+}
+
+// dspasReferencingCABundle maps a ConfigMap event to the DSPAs in its namespace whose
+// spec.apiServer.cABundle names it. The reader must support the field index above.
+func (r *DSPAReconciler) dspasReferencingCABundle(reader client.Reader) handler.MapFunc {
+	return func(ctx context.Context, o client.Object) []reconcile.Request {
+		var dspaList dspav1.DataSciencePipelinesApplicationList
+		if err := reader.List(ctx, &dspaList, client.InNamespace(o.GetNamespace()),
+			client.MatchingFields{apiServerCABundleConfigMapIndex: o.GetName()}); err != nil {
+			r.Log.Error(err, "unable to list DSPAs referencing CA bundle ConfigMap",
+				"namespace", o.GetNamespace(), "configMap", o.GetName())
+			return nil
+		}
+		requests := make([]reconcile.Request, 0, len(dspaList.Items))
+		for i := range dspaList.Items {
+			if util.DSPAWithSupportedDSPVersion(&dspaList.Items[i]) {
+				requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&dspaList.Items[i])})
+			}
+		}
+		if len(requests) > 0 {
+			r.Log.V(1).Info("Reconcile event triggered by change on API server CA bundle ConfigMap",
+				"namespace", o.GetNamespace(), "configMap", o.GetName())
+		}
+		return requests
+	}
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *DSPAReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.ManifestFetcher == nil {
 		r.ManifestFetcher = NewOCIManifestFetcher(r.Log, r.AllowedRegistries)
+	}
+	// Index DSPAs by the ConfigMap named in spec.apiServer.cABundle so a CA edit can find them.
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &dspav1.DataSciencePipelinesApplication{},
+		apiServerCABundleConfigMapIndex, indexAPIServerCABundleConfigMap); err != nil {
+		return err
 	}
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&dspav1.DataSciencePipelinesApplication{}).
@@ -1053,6 +1080,12 @@ func (r *DSPAReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				}
 				return requests
 			}),
+		)).
+		// The API server loads PostgreSQL root CAs at startup, so an edit to the ConfigMap named in
+		// spec.apiServer.cABundle must reconcile the DSPA to roll out the API server, even when
+		// the DSPA does not own that ConfigMap.
+		WatchesRawSource(source.Kind[client.Object](mgr.GetCache(), &corev1.ConfigMap{},
+			handler.EnqueueRequestsFromMapFunc(r.dspasReferencingCABundle(mgr.GetCache())),
 		)).
 		WatchesRawSource(source.Kind[client.Object](mgr.GetCache(), &corev1.Pod{},
 			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {

@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,7 +37,6 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -159,8 +159,8 @@ func (s *ControllerSuite) TestPostgreSQLDeclarative() {
 			require.NoError(t, yaml.UnmarshalStrict(manifest, dspa))
 			dspa.Namespace = uc.Ns
 			typeMeta := dspa.TypeMeta
-			// Exercise CRD validation and defaults without handing the DSPA to
-			// the manager, which still gates PostgreSQL workload deployment.
+			// Exercise CRD validation and defaults, then render the components
+			// directly so the expected manifests do not race the manager.
 			require.NoError(t, k8sClient.Create(ctx, dspa, client.DryRunAll))
 			// The typed client clears type metadata, which owner references need.
 			dspa.TypeMeta = typeMeta
@@ -180,7 +180,47 @@ func (s *ControllerSuite) TestPostgreSQLDeclarative() {
 	}
 }
 
-func (s *ControllerSuite) TestMySQLToPostgreSQLKeepsAPIServerDeployment() {
+func apiServerContainer(deployment *appsv1.Deployment) *corev1.Container {
+	for i := range deployment.Spec.Template.Spec.Containers {
+		if deployment.Spec.Template.Spec.Containers[i].Name == "ds-pipeline-api-server" {
+			return &deployment.Spec.Template.Spec.Containers[i]
+		}
+	}
+	return nil
+}
+
+func hasEnv(container *corev1.Container, name, value string) bool {
+	return container != nil && slices.ContainsFunc(container.Env, func(env corev1.EnvVar) bool {
+		return env.Name == name && env.Value == value
+	})
+}
+
+// waitForStableResourceVersions waits until none of the objects change for the given period,
+// leaving each object refreshed to its latest state.
+func waitForStableResourceVersions(t *testing.T, period time.Duration, objects ...client.Object) {
+	t.Helper()
+	versions := func() []string {
+		current := make([]string, 0, len(objects))
+		for _, object := range objects {
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
+				return nil
+			}
+			current = append(current, object.GetResourceVersion())
+		}
+		return current
+	}
+	last, stableSince := versions(), time.Now()
+	require.Eventually(t, func() bool {
+		current := versions()
+		if current == nil || !slices.Equal(current, last) {
+			last, stableSince = current, time.Now()
+			return false
+		}
+		return time.Since(stableSince) >= period
+	}, 30*time.Second, 200*time.Millisecond, "objects should stop changing once reconciliation settles")
+}
+
+func (s *ControllerSuite) TestMySQLToPostgreSQLRollsOutAPIServer() {
 	setup()
 	t := s.T()
 	const fixture = "testdata/postgresql/postgresql-defaults/"
@@ -200,24 +240,17 @@ func (s *ControllerSuite) TestMySQLToPostgreSQLKeepsAPIServerDeployment() {
 	dspa.Name = "mysql-to-postgresql"
 	dspa.Namespace = uc.Ns
 	dspa.Spec.Database.ExternalDB.Engine = dspav1.DatabaseEngineMySQL
-	currentCA := &dspav1.CABundle{ConfigMapName: "postgresql-custom-ca-bundle", ConfigMapKey: "postgres-ca.crt"}
-	dspa.Spec.APIServer.CABundle = currentCA
+	dspa.Spec.APIServer.CABundle = &dspav1.CABundle{ConfigMapName: "postgresql-custom-ca-bundle", ConfigMapKey: "postgres-ca.crt"}
 	dspa.Spec.ObjectStorage.Minio.Deploy = true
 	dspa.Spec.ObjectStorage.Minio.PVCSize = resource.MustParse("1Gi")
-	rotatedCA, err := os.ReadFile("testdata/tls/ca-bundle.crt")
+	postgreSQLCA, err := os.ReadFile("testdata/tls/ca-bundle.crt")
 	require.NoError(t, err)
-	pendingCA := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "pending-postgresql-ca", Namespace: dspa.Namespace},
-		Data:       map[string]string{"ca.crt": string(rotatedCA)},
+	postgreSQLCAConfigMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "switched-postgresql-ca", Namespace: dspa.Namespace},
+		Data:       map[string]string{"ca.crt": string(postgreSQLCA)},
 	}
-	require.NoError(t, k8sClient.Create(ctx, pendingCA))
-	t.Cleanup(func() { assert.NoError(t, k8sClient.Delete(ctx, pendingCA)) })
-	pendingCredentials := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "pending-minio-credentials", Namespace: dspa.Namespace},
-		Data:       map[string][]byte{"access": []byte("new-test-access"), "secret": []byte("new-test-secret")},
-	}
-	require.NoError(t, k8sClient.Create(ctx, pendingCredentials))
-	t.Cleanup(func() { assert.NoError(t, k8sClient.Delete(ctx, pendingCredentials)) })
+	require.NoError(t, k8sClient.Create(ctx, postgreSQLCAConfigMap))
+	t.Cleanup(func() { assert.NoError(t, k8sClient.Delete(ctx, postgreSQLCAConfigMap)) })
 	require.NoError(t, k8sClient.Create(ctx, dspa))
 	t.Cleanup(func() { assert.NoError(t, k8sClient.Delete(ctx, dspa)) })
 
@@ -226,83 +259,131 @@ func (s *ControllerSuite) TestMySQLToPostgreSQLKeepsAPIServerDeployment() {
 	before := &appsv1.Deployment{}
 	require.Eventually(t, func() bool {
 		return k8sClient.Get(ctx, deploymentKey, before) == nil &&
-			k8sClient.Get(ctx, key, dspa) == nil && dspa.Status.APIServerCABundleSource ==
-			"false:"+currentCA.ConfigMapName+"/"+currentCA.ConfigMapKey
-	}, 10*time.Second, 100*time.Millisecond)
-	assert.True(t, slices.ContainsFunc(before.Spec.Template.Spec.Containers, func(c corev1.Container) bool {
-		return c.Name == "ds-pipeline-api-server" && slices.Contains(c.Env, corev1.EnvVar{Name: "DBCONFIG_MYSQLCONFIG_PORT", Value: "3306"})
-	}), "API server should use the default MySQL port")
-	bundleKey := client.ObjectKey{Namespace: dspa.Namespace, Name: config.CustomDSPTrustedCAConfigMapNamePrefix + "-" + dspa.Name}
-	bundleBefore := &corev1.ConfigMap{}
-	require.NoError(t, k8sClient.Get(ctx, bundleKey, bundleBefore))
-	minioKey := client.ObjectKey{Namespace: dspa.Namespace, Name: config.MinioHostPrefix + "-" + dspa.Name}
-	minioBefore := &appsv1.Deployment{}
-	require.NoError(t, k8sClient.Get(ctx, minioKey, minioBefore))
+			hasEnv(apiServerContainer(before), "DBCONFIG_MYSQLCONFIG_PORT", "3306")
+	}, 10*time.Second, 100*time.Millisecond, "API server should start with the default MySQL port")
 
 	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := k8sClient.Get(ctx, key, dspa); err != nil {
 			return err
 		}
 		dspa.Spec.Database.ExternalDB.Engine = dspav1.DatabaseEnginePostgreSQL
-		dspa.Spec.Database.ExternalDB.Port = "5432"
-		dspa.Spec.APIServer.CABundle = &dspav1.CABundle{ConfigMapName: pendingCA.Name, ConfigMapKey: "ca.crt"}
-		dspa.Spec.APIServer.CABundleFileName = "new-postgresql-ca.crt"
-		dspa.Spec.ObjectStorage.Minio.S3CredentialSecret = &dspav1.S3CredentialSecret{
-			SecretName: pendingCredentials.Name, AccessKey: "access", SecretKey: "secret",
-		}
+		dspa.Spec.Database.ExternalDB.Port = ""
+		dspa.Spec.APIServer.CABundle = &dspav1.CABundle{ConfigMapName: postgreSQLCAConfigMap.Name, ConfigMapKey: "ca.crt"}
 		return k8sClient.Update(ctx, dspa)
 	}))
-	require.Eventually(t, func() bool {
-		if err := k8sClient.Get(ctx, key, dspa); err != nil {
-			return false
-		}
-		ready := meta.FindStatusCondition(dspa.Status.Conditions, config.APIServerReady)
-		return ready != nil && ready.Status == metav1.ConditionFalse &&
-			ready.Message == postgreSQLWorkloadsGatedMsg
-	}, 10*time.Second, 100*time.Millisecond)
 
 	after := &appsv1.Deployment{}
-	require.NoError(t, k8sClient.Get(ctx, deploymentKey, after))
-	require.Equal(t, before.UID, after.UID)
-	require.Equal(t, before.Spec, after.Spec)
-	minioAfter := &appsv1.Deployment{}
-	require.NoError(t, k8sClient.Get(ctx, minioKey, minioAfter))
-	require.Equal(t, minioBefore.UID, minioAfter.UID)
-	require.Equal(t, minioBefore.Spec, minioAfter.Spec)
-	bundleAfter := &corev1.ConfigMap{}
-	require.NoError(t, k8sClient.Get(ctx, bundleKey, bundleAfter))
-	require.Equal(t, bundleBefore.Data, bundleAfter.Data)
-	// An edit to the mounted ConfigMap must not redirect the source used for refresh.
-	bundleAfter.Annotations = map[string]string{
-		"datasciencepipelinesapplications.opendatahub.io/ca-bundle-source": "false:untracked-ca/ca.crt",
-	}
-	require.NoError(t, k8sClient.Update(ctx, bundleAfter))
-
-	// Rotate the original CA while PostgreSQL uses a different source and filename.
-	source := &corev1.ConfigMap{}
-	sourceKey := client.ObjectKey{Namespace: dspa.Namespace, Name: currentCA.ConfigMapName}
-	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		if err := k8sClient.Get(ctx, sourceKey, source); err != nil {
-			return err
-		}
-		source.Data[currentCA.ConfigMapKey] = string(rotatedCA)
-		return k8sClient.Update(ctx, source)
-	}))
-	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		if err := k8sClient.Get(ctx, key, dspa); err != nil {
-			return err
-		}
-		dspa.Annotations["test-ca-rotated"] = "true"
-		return k8sClient.Update(ctx, dspa)
-	}))
 	require.Eventually(t, func() bool {
-		if err := k8sClient.Get(ctx, bundleKey, bundleAfter); err != nil {
+		if err := k8sClient.Get(ctx, deploymentKey, after); err != nil {
 			return false
 		}
-		priorKey := config.CustomDSPTrustedCAConfigMapKey
-		return len(bundleAfter.Data) == 1 && bundleAfter.Data[priorKey] != "" &&
-			bundleAfter.Data[priorKey] != bundleBefore.Data[priorKey]
-	}, 10*time.Second, 100*time.Millisecond)
-	require.NoError(t, k8sClient.Get(ctx, deploymentKey, after))
-	require.Equal(t, before.Spec, after.Spec)
+		container := apiServerContainer(after)
+		return hasEnv(container, "DBDRIVERNAME", "pgx") &&
+			hasEnv(container, "DBCONFIG_POSTGRESQLCONFIG_PORT", "5432") &&
+			!hasEnv(container, "DBCONFIG_MYSQLCONFIG_PORT", "3306")
+	}, 10*time.Second, 100*time.Millisecond, "API server should roll out with PostgreSQL settings")
+	assert.Equal(t, before.UID, after.UID)
+	assert.NotEqual(t, before.Spec.Template.Annotations["configHash"], after.Spec.Template.Annotations["configHash"])
+
+	bundle := &corev1.ConfigMap{}
+	bundleKey := client.ObjectKey{Namespace: dspa.Namespace, Name: config.CustomDSPTrustedCAConfigMapNamePrefix + "-" + dspa.Name}
+	require.NoError(t, k8sClient.Get(ctx, bundleKey, bundle))
+	assert.Contains(t, bundle.Data[config.CustomDSPTrustedCAConfigMapKey], strings.TrimSpace(string(postgreSQLCA)))
+}
+
+// An edit to the ConfigMap named in spec.apiServer.cABundle, which the DSPA does not own,
+// must reconcile the DSPA on its own and roll the API server to load the new PostgreSQL CA.
+func (s *ControllerSuite) TestPostgreSQLCABundleEditRollsOutAPIServer() {
+	setup()
+	t := s.T()
+	const fixture = "testdata/postgresql/postgresql-custom-ca/"
+	viper.SetConfigFile(fixture + "config.yaml")
+	require.NoError(t, viper.ReadInConfig())
+	// Rule out the periodic requeue so only the ConfigMap watch can pick up the edit.
+	viper.Set(config.RequeueTimeConfigName, time.Hour)
+	t.Cleanup(func() { viper.Set(config.RequeueTimeConfigName, config.DefaultRequeueTime) })
+	credentials := fixture + "deploy/00_credentials.yaml"
+	util.DeployResource(uc, credentials, t)
+	t.Cleanup(func() { util.DeleteResource(uc, credentials, t) })
+
+	initialCA, err := os.ReadFile("testdata/tls/dummy-ca-bundle.crt")
+	require.NoError(t, err)
+	rotatedCA, err := os.ReadFile("testdata/tls/ca-bundle.crt")
+	require.NoError(t, err)
+	caConfigMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "edited-postgresql-ca", Namespace: uc.Ns},
+		Data:       map[string]string{"ca.crt": string(initialCA)},
+	}
+	require.NoError(t, k8sClient.Create(ctx, caConfigMap))
+	t.Cleanup(func() { assert.NoError(t, k8sClient.Delete(ctx, caConfigMap)) })
+
+	manifest, err := os.ReadFile(fixture + "dspa.yaml")
+	require.NoError(t, err)
+	dspa := &dspav1.DataSciencePipelinesApplication{}
+	require.NoError(t, yaml.UnmarshalStrict(manifest, dspa))
+	dspa.Name = "postgresql-ca-edit"
+	dspa.Namespace = uc.Ns
+	dspa.Spec.APIServer.CABundle = &dspav1.CABundle{ConfigMapName: caConfigMap.Name, ConfigMapKey: "ca.crt"}
+	require.NoError(t, k8sClient.Create(ctx, dspa))
+	t.Cleanup(func() { assert.NoError(t, k8sClient.Delete(ctx, dspa)) })
+
+	key := client.ObjectKeyFromObject(dspa)
+	deploymentKey := client.ObjectKey{Namespace: dspa.Namespace, Name: apiServerDefaultResourceNamePrefix + dspa.Name}
+	bundleKey := client.ObjectKey{Namespace: dspa.Namespace, Name: config.CustomDSPTrustedCAConfigMapNamePrefix + "-" + dspa.Name}
+	before := &appsv1.Deployment{}
+	bundle := &corev1.ConfigMap{}
+	require.Eventually(t, func() bool {
+		return k8sClient.Get(ctx, deploymentKey, before) == nil &&
+			hasEnv(apiServerContainer(before), "DBDRIVERNAME", "pgx") &&
+			k8sClient.Get(ctx, bundleKey, bundle) == nil &&
+			strings.Contains(bundle.Data[dspa.Spec.APIServer.CABundleFileName], strings.TrimSpace(string(initialCA)))
+	}, 10*time.Second, 100*time.Millisecond, "PostgreSQL API server should deploy with the initial CA")
+	// PostgreSQL no longer stops at the API server: the other pipeline components deploy too.
+	for _, prefix := range []string{
+		persistenceAgentDefaultResourceNamePrefix,
+		scheduledWorkflowDefaultResourceNamePrefix,
+		workflowControllerDefaultResourceNamePrefix,
+	} {
+		componentKey := client.ObjectKey{Namespace: dspa.Namespace, Name: prefix + dspa.Name}
+		require.Eventually(t, func() bool {
+			return k8sClient.Get(ctx, componentKey, &appsv1.Deployment{}) == nil
+		}, 10*time.Second, 100*time.Millisecond, "PostgreSQL DSPA should deploy %s", componentKey.Name)
+	}
+	// Let reconciles queued by the initial create settle, so none of them can pick up the edit.
+	waitForStableResourceVersions(t, 3*time.Second, dspa, before)
+	generation := dspa.Generation
+	hashBefore := before.Spec.Template.Annotations["configHash"]
+	require.NotEmpty(t, hashBefore)
+
+	// Changing only the ConfigMap's metadata leaves the CA unchanged, so it must not roll out the API server.
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(caConfigMap), caConfigMap); err != nil {
+			return err
+		}
+		caConfigMap.Labels = map[string]string{"test-metadata-only-edit": "true"}
+		return k8sClient.Update(ctx, caConfigMap)
+	}))
+	waitForStableResourceVersions(t, 3*time.Second, dspa, before)
+	require.Equal(t, hashBefore, before.Spec.Template.Annotations["configHash"],
+		"a metadata-only ConfigMap edit should not roll out the API server")
+
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(caConfigMap), caConfigMap); err != nil {
+			return err
+		}
+		caConfigMap.Data["ca.crt"] = string(rotatedCA)
+		return k8sClient.Update(ctx, caConfigMap)
+	}))
+
+	after := &appsv1.Deployment{}
+	require.Eventually(t, func() bool {
+		return k8sClient.Get(ctx, deploymentKey, after) == nil &&
+			after.Spec.Template.Annotations["configHash"] != hashBefore
+	}, 15*time.Second, 100*time.Millisecond, "editing only the CA ConfigMap should roll out the API server")
+	require.NoError(t, k8sClient.Get(ctx, bundleKey, bundle))
+	mounted := bundle.Data[dspa.Spec.APIServer.CABundleFileName]
+	assert.Contains(t, mounted, strings.TrimSpace(string(rotatedCA)))
+	assert.NotContains(t, mounted, strings.TrimSpace(string(initialCA)))
+	require.NoError(t, k8sClient.Get(ctx, key, dspa))
+	assert.Equal(t, generation, dspa.Generation, "the DSPA spec should not change")
 }

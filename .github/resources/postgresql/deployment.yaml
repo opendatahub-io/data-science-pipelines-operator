@@ -1,0 +1,101 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgresql
+  labels:
+    app: postgresql
+spec:
+  strategy:
+    type: Recreate  # The backing PVC is ReadWriteOnce.
+  selector:
+    matchLabels:
+      app: postgresql
+  template:
+    metadata:
+      labels:
+        app: postgresql
+    spec:
+      initContainers:
+        # PostgreSQL requires its private key to be owned by the server user
+        # and not readable by others, which a Secret volume can't provide.
+        - name: copy-tls
+          image: docker.io/library/postgres:17
+          command:
+            - sh
+            - -ec
+            - |
+              install -o 999 -g 999 -m 0644 /tls-secret/tls.crt /tls/tls.crt
+              install -o 999 -g 999 -m 0600 /tls-secret/tls.key /tls/tls.key
+          volumeMounts:
+            - name: tls-secret
+              mountPath: /tls-secret
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+      containers:
+        - name: postgresql
+          image: docker.io/library/postgres:17
+          args:
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/tls/tls.crt
+            - -c
+            - ssl_key_file=/tls/tls.key
+            - -c
+            - ssl_min_protocol_version=TLSv1.2
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgresql-credentials
+                  key: admin-password
+            - name: PIPELINES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgresql-credentials
+                  key: pipelines-password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: [pg_isready, -h, 127.0.0.1, -U, postgres]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 5432
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          resources:
+            limits:
+              cpu: 250m
+              memory: 512Mi
+            requests:
+              cpu: 50m
+              memory: 256Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: postgresql-data
+        - name: tls
+          emptyDir: {}
+        - name: tls-secret
+          secret:
+            secretName: postgresql-tls
+        - name: init
+          configMap:
+            name: postgresql-init
+            # Executable, so the entrypoint runs the script instead of sourcing it.
+            defaultMode: 0755
