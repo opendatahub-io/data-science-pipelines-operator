@@ -44,6 +44,8 @@ type monitoringObservation struct {
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,resourceNames=prometheusrules.monitoring.rhobs,verbs=list;watch
 // +kubebuilder:rbac:groups=monitoring.rhobs,resources=prometheusrules,resourceNames=data-science-pipelines-operator-datasciencepipelines-prometheusrules,verbs=get;update;patch
 // +kubebuilder:rbac:groups=monitoring.rhobs,resources=servicemonitors,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=authorization.observability.openshift.io,resources=servicemonitors,verbs=create
+// +kubebuilder:rbac:groups=authorization.observability.openshift.io,resources=servicemonitors,resourceNames=data-science-pipelines-operator-rhoai-service-monitor,verbs=delete;update
 // +kubebuilder:rbac:urls=/metrics,verbs=get
 
 func (r *AIPipelinesReconciler) reconcileMonitoringResources(

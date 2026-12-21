@@ -175,6 +175,21 @@ rules:
   verbs:
   - create
 - apiGroups:
+  - authorization.observability.openshift.io
+  resources:
+  - servicemonitors
+  verbs:
+  - create
+- apiGroups:
+  - authorization.observability.openshift.io
+  resourceNames:
+  - data-science-pipelines-operator-rhoai-service-monitor
+  resources:
+  - servicemonitors
+  verbs:
+  - delete
+  - update
+- apiGroups:
   - batch
   resources:
   - jobs
