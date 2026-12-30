@@ -5,7 +5,7 @@ on:
       - main
   pull_request:
     paths:
-      - Dockerfile
+      - Dockerfile.konflux
       - Makefile
       - go.mod
       - go.sum

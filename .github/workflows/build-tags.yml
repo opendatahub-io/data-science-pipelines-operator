@@ -112,7 +112,7 @@ jobs:
           SOURCE_BRANCH: ${{ env.SOURCE_DSPO_BRANCH }}
         with:
           IMAGE_REPO: ${{ env.IMAGE_REPO_DSPO }}
-          DOCKERFILE: Dockerfile
+          DOCKERFILE: Dockerfile.konflux
           GH_REPO: ${{ github.repository }}
           OVERWRITE: ${{ env.OVERWRITE_IMAGES }}
 
