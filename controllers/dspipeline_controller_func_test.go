@@ -36,6 +36,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -305,4 +306,42 @@ func (s *ControllerSuite) TestMySQLToPostgreSQLKeepsAPIServerDeployment() {
 	}, 10*time.Second, 100*time.Millisecond)
 	require.NoError(t, k8sClient.Get(ctx, deploymentKey, after))
 	require.Equal(t, before.Spec, after.Spec)
+}
+
+func (s *ControllerSuite) TestNetworkPoliciesAreNotRewritten() {
+	t := s.T()
+	reconciler := &DSPAReconciler{
+		Client:        k8sClient,
+		Log:           ctrl.Log.WithName("network-policies"),
+		Scheme:        k8sClient.Scheme(),
+		TemplatesPath: "../config/internal/",
+	}
+	// The DSPA is not created, so the manager does not reconcile it as well.
+	dspa := &dspav1.DataSciencePipelinesApplication{
+		TypeMeta:   metav1.TypeMeta{APIVersion: dspav1.GroupVersion.String(), Kind: "DataSciencePipelinesApplication"},
+		ObjectMeta: metav1.ObjectMeta{Name: "policies", Namespace: WorkingNamespace, UID: "policies"},
+	}
+	params := &DSPAParams{
+		Name:                         dspa.Name,
+		Namespace:                    dspa.Namespace,
+		APIServerDefaultResourceName: "ds-pipeline-" + dspa.Name,
+		DSPONamespace:                WorkingNamespace,
+	}
+
+	for policyName, template := range map[string]string{
+		"mariadb-" + dspa.Name: "mariadb/default/networkpolicy.yaml.tmpl",
+		"minio-" + dspa.Name:   "minio/default/networkpolicy.yaml.tmpl",
+	} {
+		t.Run(policyName, func(t *testing.T) {
+			policy := &networkingv1.NetworkPolicy{}
+			for range 3 {
+				require.NoError(t, reconciler.Apply(dspa, params, template))
+			}
+			require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Namespace: WorkingNamespace, Name: policyName}, policy))
+			t.Cleanup(func() { require.NoError(t, k8sClient.Delete(ctx, policy)) })
+			require.Equal(t, int64(1), policy.Generation)
+			require.Contains(t, policy.Spec.PolicyTypes, networkingv1.PolicyTypeEgress)
+			require.Empty(t, policy.Spec.Egress)
+		})
+	}
 }
