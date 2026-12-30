@@ -32,5 +32,6 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+  # No egress rules, so all outbound traffic is denied. Do not write "egress: []": the API
+  # server does not return an empty list, so every reconcile would update the policy.
   # The MariaDB pod only accepts connections. Its probes use 127.0.0.1 and its own port.
-  egress: []

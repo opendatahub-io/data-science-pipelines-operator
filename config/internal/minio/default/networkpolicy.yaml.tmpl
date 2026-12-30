@@ -11,8 +11,9 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+  # No egress rules, so all outbound traffic is denied. Do not write "egress: []": the API
+  # server does not return an empty list, so every reconcile would update the policy.
   # The MinIO pod only serves data on port 9000. Its probes use that same port.
-  egress: []
   ingress:
     - ports:
         - protocol: TCP
