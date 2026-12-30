@@ -53,7 +53,7 @@ IMG ?= quay.io/opendatahub/data-science-pipelines-operator:odh-main
 # Default is amd64.
 TARGETARCH ?= amd64
 
-# BUILDER_ARCH selects the builder stage platform in the Dockerfile (multiarch or arm64).
+# BUILDER_ARCH selects the builder stage platform in the Dockerfile.konflux (multiarch or arm64).
 # Default is multiarch for production builds on Linux.
 # Mac users must set BUILDER_ARCH=arm64 for local development because the
 # multiarch image segfaults under QEMU emulation on Apple Silicon.
@@ -209,11 +209,17 @@ build: generate fmt vet ## Build manager binary.
 run: manifests generate fmt vet ## Run a controller from your host.
 	go run .
 
+## Public runtime base for local/CI builds. Keep in sync with the default in
+## .github/actions/build/action.yaml and the build-args in
+## .tekton/odh-data-science-pipelines-operator-controller-push.yaml.
+RUNTIME_IMAGE ?= registry.access.redhat.com/ubi9/ubi-minimal:9.9
+
 .PHONY: podman-build
 podman-build: ## Build container image with the manager.
-	podman build --platform linux/$(TARGETARCH) \
+	podman build -f Dockerfile.konflux --platform linux/$(TARGETARCH) \
 		--build-arg "TARGETARCH=$(TARGETARCH)" \
 		--build-arg "BUILDER_ARCH=$(BUILDER_ARCH)" \
+		--build-arg "RUNTIME_IMAGE=$(RUNTIME_IMAGE)" \
 		-t "$(IMG)" .
 
 .PHONY: podman-push

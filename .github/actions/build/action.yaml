@@ -14,6 +14,9 @@ inputs:
     default: "false"
     description: "GH org/repo that contains the dockerfile to source."
     required: true
+  RUNTIME_IMAGE:
+    description: "Runtime base image to pass as build-arg to the Dockerfile. Defaults to the publicly pullable ubi9/ubi-minimal."
+    required: false
 runs:
   using: "composite"
   steps:
@@ -61,5 +64,10 @@ runs:
       working-directory: build
       env:
         IMAGE: quay.io/${{ env.QUAY_ORG }}/${{ inputs.IMAGE_REPO }}:${{ env.TARGET_IMAGE_TAG }}
+        RUNTIME_IMAGE: ${{ inputs.RUNTIME_IMAGE }}
+        DOCKERFILE: ${{ inputs.DOCKERFILE }}
       run: |
-          podman build . -f ${{ inputs.DOCKERFILE }} -t ${{ env.IMAGE }} && podman push ${{ env.IMAGE }}
+          # Public runtime base default; keep in sync with the Makefile RUNTIME_IMAGE
+          # and the build-args in .tekton/odh-data-science-pipelines-operator-controller-push.yaml.
+          RT="${RUNTIME_IMAGE:-registry.access.redhat.com/ubi9/ubi-minimal:9.9}"
+          podman build . -f "$DOCKERFILE" --build-arg "RUNTIME_IMAGE=$RT" -t "$IMAGE" && podman push "$IMAGE"
